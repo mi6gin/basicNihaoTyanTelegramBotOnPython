@@ -22,7 +22,7 @@ from nihao_tyan.storage.chats import count_active_chats, get_chat_at
 from nihao_tyan.storage.models import Appeal
 from nihao_tyan.storage.users import get_user_at, get_user_language
 from nihao_tyan.telegram.callbacks import Callback
-from nihao_tyan.telegram.common import authorize_callback, edit_screen, send_attachment, sync_user
+from nihao_tyan.telegram.common import authorize_callback, edit_screen, send_attachments, sync_user
 from nihao_tyan.telegram.constants import CATEGORIES, MAX_ANSWER_LENGTH, QUICK_REPLY_KEYS
 from nihao_tyan.telegram.keyboards.admin import (
     admin_appeal_keyboard,
@@ -642,11 +642,6 @@ async def send_admin_attachments(callback: CallbackQuery, bot: Bot) -> None:
         await callback.answer(translate("error.not_found", language), show_alert=True)
         return
     attachments = await get_appeal_messages(appeal.id, limit=50, attachments_only=True)
-    failed = 0
-    for item in attachments:
-        try:
-            await send_attachment(bot, callback.from_user.id, item.content_type, item.file_id, item.text)
-        except TelegramBadRequest:
-            failed += 1
+    sent, failed = await send_attachments(bot, callback.from_user.id, attachments)
     key = "support.attachments_partial" if failed else "support.attachments_sent"
-    await callback.answer(translate(key, language, count=len(attachments) - failed, failed=failed))
+    await callback.answer(translate(key, language, count=sent, failed=failed))

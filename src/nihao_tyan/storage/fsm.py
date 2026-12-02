@@ -3,7 +3,7 @@ from typing import Any
 
 from aiogram.fsm.state import State
 from aiogram.fsm.storage.base import BaseStorage, StateType, StorageKey
-from sqlalchemy import select
+from sqlalchemy import delete, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncEngine
 
@@ -39,6 +39,16 @@ class PostgreSQLStorage(BaseStorage):
 
     async def set_state(self, key: StorageKey, state: StateType = None) -> None:
         state_value = state.state if isinstance(state, State) else state
+        if state_value is None:
+            async with self.engine.begin() as connection:
+                deleted = await connection.execute(
+                    delete(fsm_states).where(self._condition(key) & (fsm_states.c.data == {}))
+                )
+                if deleted.rowcount == 0:
+                    await connection.execute(
+                        update(fsm_states).where(self._condition(key)).values(state=None)
+                    )
+            return
         statement = insert(fsm_states).values(**self._key(key), state=state_value)
         statement = statement.on_conflict_do_update(
             index_elements=[
@@ -60,6 +70,16 @@ class PostgreSQLStorage(BaseStorage):
 
     async def set_data(self, key: StorageKey, data: Mapping[str, Any]) -> None:
         value = dict(data)
+        if not value:
+            async with self.engine.begin() as connection:
+                deleted = await connection.execute(
+                    delete(fsm_states).where(self._condition(key) & fsm_states.c.state.is_(None))
+                )
+                if deleted.rowcount == 0:
+                    await connection.execute(
+                        update(fsm_states).where(self._condition(key)).values(data={})
+                    )
+            return
         statement = insert(fsm_states).values(**self._key(key), data=value)
         statement = statement.on_conflict_do_update(
             index_elements=[

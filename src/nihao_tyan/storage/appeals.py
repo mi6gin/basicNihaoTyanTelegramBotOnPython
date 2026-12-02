@@ -282,11 +282,14 @@ async def add_user_message(
     return _appeal(row)
 
 
-async def close_appeal(appeal_id: int) -> Appeal | None:
+async def close_appeal(appeal_id: int, *, user_id: int | None = None) -> Appeal | None:
     now = datetime.now(UTC)
+    condition = (appeals.c.id == appeal_id) & (appeals.c.workflow_status != "closed")
+    if user_id is not None:
+        condition = condition & (appeals.c.user_id == user_id)
     statement = (
         update(appeals)
-        .where((appeals.c.id == appeal_id) & (appeals.c.workflow_status != "closed"))
+        .where(condition)
         .values(status=True, workflow_status="closed", updated_at=now, closed_at=now)
         .returning(*APPEAL_COLUMNS)
     )

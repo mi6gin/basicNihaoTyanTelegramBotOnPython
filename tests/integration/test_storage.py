@@ -4,6 +4,7 @@ import unittest
 
 from aiogram.fsm.storage.base import StorageKey
 from aiogram.types import Chat
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import create_async_engine
 
 import nihao_tyan.storage.appeals as appeals
@@ -11,7 +12,7 @@ import nihao_tyan.storage.chats as chats
 import nihao_tyan.storage.users as users
 from nihao_tyan.storage.database import set_database_engine
 from nihao_tyan.storage.fsm import PostgreSQLStorage
-from nihao_tyan.storage.tables import metadata
+from nihao_tyan.storage.tables import fsm_states, metadata
 
 TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL")
 
@@ -131,3 +132,31 @@ class StorageTests(unittest.IsolatedAsyncioTestCase):
         reopened = PostgreSQLStorage(self.engine)
         self.assertEqual(await reopened.get_state(key), "SupportState:waiting_for_text")
         self.assertEqual(await reopened.get_data(key), {"prompt_message_id": 10})
+
+    async def test_clearing_fsm_removes_empty_row(self) -> None:
+        storage = PostgreSQLStorage(self.engine)
+        first = StorageKey(bot_id=1, chat_id=2, user_id=3)
+        await storage.set_state(first, "SupportState:waiting_for_text")
+        await storage.set_data(first, {"prompt_message_id": 10})
+        await storage.set_state(first, None)
+        await storage.set_data(first, {})
+
+        second = StorageKey(bot_id=1, chat_id=2, user_id=4)
+        await storage.set_state(second, "SupportState:waiting_for_text")
+        await storage.set_data(second, {"prompt_message_id": 11})
+        await storage.set_data(second, {})
+        await storage.set_state(second, None)
+
+        async with self.engine.connect() as connection:
+            count = await connection.scalar(select(func.count()).select_from(fsm_states))
+        self.assertEqual(count, 0)
+
+    async def test_close_appeal_with_user_id_enforces_owner(self) -> None:
+        await self.add_user(7)
+        await self.add_user(8)
+        appeal_id = await appeals.create_appeal(7, "Owner appeal")
+        self.assertIsNone(await appeals.close_appeal(appeal_id, user_id=8))
+        self.assertEqual((await appeals.get_admin_appeal(appeal_id)).workflow_status, "new")
+        closed = await appeals.close_appeal(appeal_id, user_id=7)
+        self.assertIsNotNone(closed)
+        self.assertEqual(closed.workflow_status, "closed")

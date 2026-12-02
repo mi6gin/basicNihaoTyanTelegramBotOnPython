@@ -15,6 +15,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from aiogram import BaseMiddleware, Bot
+from aiogram.exceptions import TelegramRetryAfter
 from aiogram.types import BufferedInputFile, Message, Update
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -32,6 +33,7 @@ JOURNAL_DIRECTORY = DATA_DIRECTORY / "logs"
 _active_journal: "DailyJournal | None" = None
 logger = logging.getLogger(__name__)
 MAX_ERROR_FILE_BYTES = 45 * 1024 * 1024
+MAX_ERROR_QUEUE_SIZE = 50
 
 
 class DailyJournal:
@@ -280,13 +282,21 @@ class JournalErrorHandler(logging.Handler):
 class AdminErrorHandler(logging.Handler):
     """Send each error log record to administrators as a text document."""
 
-    def __init__(self, bot: Bot, admin_ids: frozenset[int]) -> None:
+    def __init__(self, bot: Bot, admin_ids: frozenset[int], *, maxsize: int = MAX_ERROR_QUEUE_SIZE) -> None:
         super().__init__(level=logging.ERROR)
         self.bot = bot
         self.admin_ids = tuple(sorted(admin_ids))
         self.loop = asyncio.get_running_loop()
-        self.queue: asyncio.Queue[tuple[str, str]] = asyncio.Queue()
+        self.queue: asyncio.Queue[tuple[str, str]] = asyncio.Queue(maxsize=maxsize)
+        self.dropped_reports = 0
         self.worker = self.loop.create_task(self._send_reports())
+
+    def _enqueue(self, item: tuple[str, str]) -> None:
+        try:
+            self.queue.put_nowait(item)
+        except asyncio.QueueFull:
+            self.dropped_reports += 1
+            sys.stderr.write("Error report queue is full; dropping report\n")
 
     def emit(self, record: logging.LogRecord) -> None:
         if not self.admin_ids:
@@ -300,7 +310,7 @@ class AdminErrorHandler(logging.Handler):
                 f"Logger: {record.name}\n\n"
                 f"{self.format(record)}\n"
             ).replace(settings.bot_token, "[REDACTED_BOT_TOKEN]")
-            self.loop.call_soon_threadsafe(self.queue.put_nowait, (filename, report))
+            self.loop.call_soon_threadsafe(self._enqueue, (filename, report))
         except Exception:
             self.handleError(record)
 
@@ -313,16 +323,25 @@ class AdminErrorHandler(logging.Handler):
                     content = content[: MAX_ERROR_FILE_BYTES - 100].decode("utf-8", errors="ignore").encode("utf-8")
                     content += b"\n\n[Report truncated to fit Telegram's document limit.]\n"
                 for admin_id in self.admin_ids:
-                    try:
-                        await self.bot.send_document(
-                            admin_id,
-                            BufferedInputFile(content, filename=filename),
-                            caption="Ошибка бота. Подробности в файле.",
-                        )
-                    except Exception as error:
-                        # Logging here would create another error notification.
-                        record_event("error", logger=__name__, details=f"Could not send error report to admin {admin_id}: {error}")
-                        sys.stderr.write(f"Could not send error report to admin {admin_id}: {error}\n")
+                    for attempt in range(2):
+                        try:
+                            await self.bot.send_document(
+                                admin_id,
+                                BufferedInputFile(content, filename=filename),
+                                caption="Ошибка бота. Подробности в файле.",
+                            )
+                            break
+                        except TelegramRetryAfter as error:
+                            if attempt == 1:
+                                record_event("error", logger=__name__, details=f"Rate-limited sending error report to admin {admin_id}: {error}")
+                                sys.stderr.write(f"Could not send error report to admin {admin_id}: {error}\n")
+                                break
+                            await asyncio.sleep(error.retry_after + 1)
+                        except Exception as error:
+                            # Logging here would create another error notification.
+                            record_event("error", logger=__name__, details=f"Could not send error report to admin {admin_id}: {error}")
+                            sys.stderr.write(f"Could not send error report to admin {admin_id}: {error}\n")
+                            break
             finally:
                 self.queue.task_done()
 

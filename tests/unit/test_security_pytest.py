@@ -412,3 +412,40 @@ def test_followup_deletes_prompt_message(monkeypatch):
 
     state.clear.assert_awaited_once()
     bot.delete_message.assert_awaited_once_with(101, 44)
+
+
+def test_attachment_batch_retries_rate_limit_and_handles_api_error(monkeypatch):
+    from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
+
+    method = SendDocument(chat_id=101, document="file")
+    bot = AsyncMock()
+    bot.send_document.side_effect = [
+        TelegramRetryAfter(method=method, message="Flood", retry_after=1),
+        None,
+        TelegramAPIError(method=method, message="Server error"),
+    ]
+    attachments = [
+        SimpleNamespace(content_type="document", file_id="first", text="First"),
+        SimpleNamespace(content_type="document", file_id="second", text="Second"),
+    ]
+    sleep = AsyncMock()
+    monkeypatch.setattr(common, "ATTACHMENT_SEND_INTERVAL_SECONDS", 0)
+    monkeypatch.setattr(common.asyncio, "sleep", sleep)
+
+    sent, failed = run(common.send_attachments(bot, 101, attachments))
+
+    assert (sent, failed) == (1, 1)
+    assert bot.send_document.await_count == 3
+    sleep.assert_awaited_once_with(2)
+
+
+def test_close_user_appeal_checks_owner_atomically(monkeypatch):
+    callback = make_callback("closeappeal", chat_type="private", value="5")
+    state = AsyncMock()
+    close = AsyncMock(return_value=None)
+    monkeypatch.setattr(support, "close_appeal", close)
+
+    run(support.close_user_appeal(callback, state))
+
+    close.assert_awaited_once_with(5, user_id=101)
+    callback.answer.assert_awaited_once()

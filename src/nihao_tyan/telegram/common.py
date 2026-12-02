@@ -1,10 +1,16 @@
+import asyncio
+from collections.abc import Sequence
+
 from aiogram import Bot
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramRetryAfter
 from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message, User
 
 from nihao_tyan.i18n import telegram_language, translate
+from nihao_tyan.storage.models import AppealMessage
 from nihao_tyan.storage.users import save_user
 from nihao_tyan.telegram.callbacks import Callback
+
+ATTACHMENT_SEND_INTERVAL_SECONDS = 0.05
 
 
 async def sync_user(user: User) -> str:
@@ -61,3 +67,25 @@ async def send_attachment(bot: Bot, chat_id: int, content_type: str, file_id: st
         await bot.send_photo(chat_id, file_id, caption=caption)
     elif content_type == "document":
         await bot.send_document(chat_id, file_id, caption=caption)
+
+
+async def send_attachments(bot: Bot, chat_id: int, attachments: Sequence[AppealMessage]) -> tuple[int, int]:
+    sent = 0
+    failed = 0
+    for index, item in enumerate(attachments):
+        for attempt in range(3):
+            try:
+                await send_attachment(bot, chat_id, item.content_type, item.file_id, item.text)
+                sent += 1
+                break
+            except TelegramRetryAfter as error:
+                if attempt == 2:
+                    failed += 1
+                    break
+                await asyncio.sleep(error.retry_after + 1)
+            except TelegramAPIError:
+                failed += 1
+                break
+        if index + 1 < len(attachments) and ATTACHMENT_SEND_INTERVAL_SECONDS > 0:
+            await asyncio.sleep(ATTACHMENT_SEND_INTERVAL_SECONDS)
+    return sent, failed
