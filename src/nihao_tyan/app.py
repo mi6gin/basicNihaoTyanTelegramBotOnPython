@@ -51,7 +51,7 @@ async def run_bot() -> None:
             )
         await bot.delete_webhook(drop_pending_updates=settings.drop_pending_updates)
         allowed_updates = sorted(set(dispatcher.resolve_used_update_types()) | set(MESSAGE_UPDATE_TYPES) | {"my_chat_member"})
-        await dispatcher.start_polling(bot, allowed_updates=allowed_updates)
+        await dispatcher.start_polling(bot, allowed_updates=allowed_updates, close_bot_session=False)
     except Exception:
         logger.exception("Bot failed to start or stopped unexpectedly")
         raise

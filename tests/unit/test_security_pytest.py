@@ -359,6 +359,38 @@ def test_confirm_broadcast_runs_in_background_and_releases_lock(monkeypatch):
     run(scenario())
 
 
+def test_broadcast_cancelled_before_first_step_still_releases_lock(monkeypatch):
+    from nihao_tyan.services import broadcast as delivery
+
+    async def scenario():
+        deliver = AsyncMock()
+        callback = make_callback("broadcastsend", chat_type="private", message_id=22)
+        state = AsyncMock()
+        state.get_state.return_value = AdminState.waiting_for_broadcast_confirmation.state
+        state.get_data.return_value = {
+            "confirm_message_id": 22,
+            "kind": "news",
+            "audience": "selected",
+            "selected_ids": [1, 2],
+            "text": "Hello",
+        }
+        bot = AsyncMock()
+        monkeypatch.setattr(broadcast, "settings", SimpleNamespace(admin_ids={101}))
+        monkeypatch.setattr(broadcast, "edit_screen", AsyncMock())
+        monkeypatch.setattr(broadcast, "deliver_broadcast", deliver)
+
+        await broadcast.confirm_broadcast(callback, state, bot)
+        # Cancel immediately before the background coroutine runs its first step.
+        assert delivery.broadcast_lock.locked()
+        await delivery.cancel_active_broadcasts()
+
+        assert not delivery.broadcast_lock.locked()
+        assert not delivery.active_broadcast_tasks
+        deliver.assert_not_awaited()
+
+    run(scenario())
+
+
 def test_followup_deletes_prompt_message(monkeypatch):
     message = SimpleNamespace(
         from_user=User(id=101, is_bot=False, first_name="User"),

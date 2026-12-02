@@ -478,6 +478,11 @@ async def cancel_broadcast_draft(callback: CallbackQuery, state: FSMContext) -> 
     await callback.answer()
 
 
+def _release_broadcast_lock(_task: asyncio.Task[None]) -> None:
+    if broadcast_lock.locked():
+        broadcast_lock.release()
+
+
 async def _run_broadcast_delivery(
     bot: Bot,
     admin_id: int,
@@ -511,8 +516,6 @@ async def _run_broadcast_delivery(
             await bot.send_message(admin_id, translate("broadcast.failed", language))
         except Exception:
             logger.exception("Не удалось уведомить администратора %s об ошибке рассылки", admin_id)
-    finally:
-        broadcast_lock.release()
 
 
 @router.callback_query(lambda query: (query.data or "").startswith("broadcastsend:"))
@@ -569,6 +572,7 @@ async def confirm_broadcast(callback: CallbackQuery, state: FSMContext, bot: Bot
             )
         )
         track_broadcast_task(task)
+        task.add_done_callback(_release_broadcast_lock)
         task_started = True
     except Exception:
         logger.exception("Не удалось запустить рассылку администратора %s", callback.from_user.id)
