@@ -6,6 +6,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.methods import SendDocument
 from aiogram.types import Chat, Message, User
 
 from nihao_tyan.telegram import common
@@ -36,6 +38,66 @@ def make_callback(action, *, owner=101, clicker=101, chat_type="supergroup", mes
 @pytest.fixture(autouse=True)
 def no_user_database(monkeypatch):
     monkeypatch.setattr(common, "sync_user", AsyncMock(return_value="ru"))
+
+
+def test_admin_close_preserves_reply_to_another_appeal(monkeypatch):
+    callback = make_callback("adminclose", chat_type="private", value="5")
+    state = AsyncMock()
+    state.get_state.return_value = AdminState.waiting_for_answer.state
+    state.get_data.return_value = {"appeal_id": 8}
+    appeal = SimpleNamespace(id=5, user_id=7, category="other")
+    monkeypatch.setattr(admin, "settings", SimpleNamespace(admin_ids={101}))
+    monkeypatch.setattr(admin, "close_appeal", AsyncMock(return_value=appeal))
+    monkeypatch.setattr(admin, "get_user_language", AsyncMock(return_value="ru"))
+    monkeypatch.setattr(admin, "count_pending_appeals", AsyncMock(return_value=0))
+    monkeypatch.setattr(admin, "edit_screen", AsyncMock())
+
+    run(admin.close_admin_appeal(callback, state, AsyncMock()))
+
+    state.clear.assert_not_awaited()
+    callback.answer.assert_awaited_once()
+
+
+def test_old_attachment_with_long_caption_can_be_sent():
+    bot = AsyncMock()
+    run(common.send_attachment(bot, 7, "document", "file-id", "x" * 1500))
+    bot.send_document.assert_awaited_once_with(7, "file-id", caption="x" * 1023 + "…")
+
+
+def test_ad_prompts_track_their_cancel_button(monkeypatch):
+    monkeypatch.setattr(broadcast, "authorize_broadcast_message", AsyncMock(return_value="en"))
+    state = AsyncMock()
+    state.get_data.return_value = {"kind": "ad"}
+    message = SimpleNamespace(from_user=SimpleNamespace(id=101), text="Announcement", answer=AsyncMock())
+    message.answer.return_value.message_id = 11
+
+    run(broadcast.receive_broadcast_text(message, state))
+
+    state.update_data.assert_awaited_with(screen_message_id=11)
+    assert broadcast.is_current_broadcast_screen(make_callback("broadcastcancel", message_id=11), {"screen_message_id": 11})
+
+    message.text = "Visit"
+    message.answer.return_value.message_id = 12
+    run(broadcast.receive_broadcast_button(message, state))
+
+    state.update_data.assert_awaited_with(screen_message_id=12)
+    assert broadcast.is_current_broadcast_screen(make_callback("broadcastcancel", message_id=12), {"screen_message_id": 12})
+
+def test_attachment_batch_continues_after_telegram_rejects_a_file(monkeypatch):
+    callback = make_callback("files", chat_type="private", value="5")
+    bot = AsyncMock()
+    method = SendDocument(chat_id=101, document="old")
+    bot.send_document.side_effect = [TelegramBadRequest(method, "Invalid file"), None]
+    monkeypatch.setattr(support, "get_appeal", AsyncMock(return_value=SimpleNamespace(id=5)))
+    monkeypatch.setattr(support, "get_appeal_messages", AsyncMock(return_value=[
+        SimpleNamespace(content_type="document", file_id="old", text="Old"),
+        SimpleNamespace(content_type="document", file_id="new", text="New"),
+    ]))
+
+    run(support.send_user_attachments(callback, bot))
+
+    assert bot.send_document.await_count == 2
+    callback.answer.assert_awaited_once_with("Отправлено вложений: 1. Не удалось отправить: 1.")
 
 
 def test_group_start_shows_owner_buttons_without_admin_panel(monkeypatch):
@@ -198,7 +260,7 @@ def test_confirmed_quick_reply_uses_current_answer_state(monkeypatch):
     callback = make_callback("adminquicksend", chat_type="private", message_id=11, value="5")
     state = AsyncMock()
     state.get_state.return_value = AdminState.waiting_for_answer.state
-    state.get_data.return_value = {"appeal_id": 5, "prompt_message_id": 11, "quick_text": "Готовый ответ"}
+    state.get_data.return_value = {"appeal_id": 5, "prompt_message_id": 11, "quick_text": "Готовый ответ", "expected_update": "2026-01-01T00:00:00+00:00"}
     appeal = Appeal(5, 7, "Problem", 1, None, "2026-01-01T00:00:00+00:00", None, "waiting_user", None, None, "technical")
     save = AsyncMock(return_value=(appeal, True))
     edit = AsyncMock(return_value=11)
@@ -210,7 +272,7 @@ def test_confirmed_quick_reply_uses_current_answer_state(monkeypatch):
 
     state.clear.assert_awaited_once()
     save.assert_awaited_once()
-    assert save.await_args.args[1:] == (5, "Готовый ответ", 101)
+    assert save.await_args.args[1:] == (5, "Готовый ответ", 101, "2026-01-01T00:00:00+00:00")
     assert "сохранён" in edit.await_args.args[1]
 
 
@@ -223,3 +285,20 @@ def test_rating_button_is_bound_to_appeal_owner(monkeypatch):
 
     rate.assert_not_awaited()
     assert "другому пользователю" in callback.answer.await_args.args[0]
+
+
+def test_broadcast_distinguishes_invalid_content_from_unreachable_chat(monkeypatch):
+    from aiogram.exceptions import TelegramBadRequest
+    from aiogram.methods import SendMessage
+    from nihao_tyan.services import broadcast as delivery
+
+    method = SendMessage(chat_id=1, text="Test")
+    bot = AsyncMock()
+    bot.send_message.side_effect = [
+        TelegramBadRequest(method=method, message="Bad Request: chat not found"),
+        TelegramBadRequest(method=method, message="Bad Request: BUTTON_URL_INVALID"),
+        True,
+    ]
+    monkeypatch.setattr(delivery, "SEND_INTERVAL_SECONDS", 0)
+    result = run(delivery.deliver_broadcast(bot, 42, "news", "Test", 0, 3, "selected", (1, 2, 3)))
+    assert (result.sent, result.unavailable, result.failed) == (1, 1, 1)

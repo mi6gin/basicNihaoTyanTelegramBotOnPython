@@ -1,4 +1,5 @@
 import json
+import os
 import stat
 import tempfile
 import unittest
@@ -36,7 +37,8 @@ class DailyJournalTests(unittest.TestCase):
         self.assertEqual(self.journal.summary("2026-09-22")["categories"]["technical"], 1)
         self.assertEqual(self.journal.summary("2026-09-23")["counts"]["appeal_answered"], 1)
         self.assertEqual(self.journal.summary("2026-09-24")["counts"]["incoming_message"], 0)
-        self.assertEqual(stat.S_IMODE((self.directory / "2026-09-22.jsonl").stat().st_mode), 0o600)
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE((self.directory / "2026-09-22.jsonl").stat().st_mode), 0o600)
 
     def test_keeps_only_30_daily_files_and_ignores_other_files(self) -> None:
         self.directory.mkdir()

@@ -1,4 +1,5 @@
 import json
+from datetime import UTC, datetime
 from typing import Any
 
 from nihao_tyan.telegram.constants import LEGACY_CATEGORIES
@@ -6,7 +7,11 @@ from nihao_tyan.i18n import translate
 from nihao_tyan.storage.models import Appeal, AppealMessage
 
 
-def appeal_status(appeal: Appeal, language: str) -> str:
+def appeal_status(appeal: Appeal, language: str, *, admin: bool = False) -> str:
+    if appeal.workflow_status == "waiting_user":
+        return translate("status.waiting_user" if admin else "status.support_replied", language)
+    if appeal.workflow_status in {"new", "in_progress"}:
+        return translate("status.waiting_support", language)
     return translate("status.closed" if appeal.workflow_status == "closed" else "status.open", language)
 
 
@@ -17,16 +22,25 @@ def appeal_category(category: str, language: str) -> str:
 
 def format_dialog(messages: list[AppealMessage], language: str, max_length: int = 2800) -> str:
     parts = []
-    for message in messages:
+    for message in reversed(messages[-8:]):
         role = translate(f"dialog.{message.sender_role}", language)
         attachment = ""
         if message.content_type != "text":
             label = message.file_name or translate(f"attachment.{message.content_type}", language)
             attachment = f"📎 {label}\n"
-        parts.append(f"{role}:\n{attachment}{message.text}")
-    dialog = "\n\n".join(parts)
-    if len(dialog) > max_length:
-        dialog = "…" + dialog[-(max_length - 1) :]
+        stamp = datetime.fromisoformat(message.created_at).astimezone(UTC).strftime("%d.%m %H:%M UTC")
+        part = f"{role} · {stamp}\n{attachment}{message.text}"
+        count = len(parts) + 1
+        prefix = translate("dialog.recent", language, count=count) + "\n\n" if count < len(messages) else ""
+        candidate = prefix + "\n\n".join([part, *reversed(parts)])
+        if len(candidate) > max_length:
+            if not parts:
+                return candidate[:max_length - 1] + "…"
+            break
+        parts.append(part)
+    dialog = "\n\n".join(reversed(parts))
+    if len(parts) < len(messages):
+        return translate("dialog.recent", language, count=len(parts)) + "\n\n" + dialog
     return dialog
 
 

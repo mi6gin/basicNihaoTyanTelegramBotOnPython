@@ -60,8 +60,15 @@ async def deliver_broadcast(
                         logger.warning("Рассылка: превышен лимит при отправке пользователю %s", user_id)
                         break
                     await asyncio.sleep(error.retry_after + 1)
-                except (TelegramForbiddenError, TelegramBadRequest):
+                except TelegramForbiddenError:
                     unavailable += 1
+                    break
+                except TelegramBadRequest as error:
+                    if error.message.lower().removeprefix("bad request: ") == "chat not found":
+                        unavailable += 1
+                    else:
+                        failed += 1
+                        logger.warning("Broadcast rejected for user %s: %s", user_id, error)
                     break
                 except TelegramAPIError as error:
                     failed += 1

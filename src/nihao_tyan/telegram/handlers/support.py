@@ -7,7 +7,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
 from nihao_tyan.services.activity_log import record_event
-from nihao_tyan.telegram.common import authorize_callback, edit_screen, sync_user
+from nihao_tyan.telegram.common import authorize_callback, edit_screen, send_attachment, sync_user
 from nihao_tyan.telegram.constants import CATEGORIES, MAX_APPEAL_LENGTH
 from nihao_tyan.telegram.keyboards.admin import admin_notice_keyboard
 from nihao_tyan.telegram.keyboards.support import appeal_keyboard, appeals_keyboard, cancel_keyboard, category_keyboard, created_keyboard, rating_keyboard, support_keyboard
@@ -40,15 +40,6 @@ def message_content(message: Message, language: str) -> tuple[str, str, str | No
         file_name = message.document.file_name or translate("attachment.document", language)
         return (message.caption or file_name).strip(), "document", message.document.file_id, file_name
     return None
-
-
-async def send_attachment(bot: Bot, chat_id: int, content_type: str, file_id: str | None, caption: str | None = None) -> None:
-    if not file_id:
-        return
-    if content_type == "photo":
-        await bot.send_photo(chat_id, file_id, caption=caption)
-    elif content_type == "document":
-        await bot.send_document(chat_id, file_id, caption=caption)
 
 
 @router.callback_query(lambda query: (query.data or "").startswith("support:"))
@@ -104,7 +95,7 @@ async def view_appeal(callback: CallbackQuery) -> None:
         await callback.answer(translate("error.not_found", language), show_alert=True)
         return
     status = appeal_status(appeal, language)
-    messages = await get_appeal_messages(appeal.id)
+    messages = await get_appeal_messages(appeal.id, limit=9)
     dialog = format_dialog(messages, language)
     await edit_screen(
         callback,
@@ -122,7 +113,7 @@ async def view_appeal(callback: CallbackQuery) -> None:
             offset,
             appeal.id,
             appeal.workflow_status == "closed",
-            any(message.file_id for message in messages),
+            bool(await get_appeal_messages(appeal.id, limit=1, attachments_only=True)),
         ),
     )
     await callback.answer()
@@ -186,9 +177,7 @@ async def cancel_appeal(callback: CallbackQuery, state: FSMContext, bot: Bot) ->
         await callback.answer(translate("support.expired", language), show_alert=True)
         return
     await state.clear()
-    if isinstance(callback.message, Message):
-        await callback.message.delete()
-        await bot.send_message(callback.from_user.id, translate("support.menu", language), reply_markup=support_keyboard(callback.from_user.id, language))
+    await edit_screen(callback, translate("support.menu", language), support_keyboard(callback.from_user.id, language))
     await callback.answer()
 
 
@@ -335,8 +324,10 @@ async def close_user_appeal(callback: CallbackQuery, state: FSMContext) -> None:
         await callback.answer(translate("support.closed", language), show_alert=True)
         return
     record_event("appeal_closed", appeal_id=appeal.id, user_id=callback.from_user.id, closed_by="user", category=appeal.category)
-    await state.clear()
-    messages = await get_appeal_messages(appeal.id)
+    if await state.get_state() == SupportState.waiting_for_followup.state and (await state.get_data()).get("appeal_id") == appeal.id:
+        await state.clear()
+    offset = await get_appeal_offset(callback.from_user.id, appeal.id)
+    messages = await get_appeal_messages(appeal.id, limit=9)
     dialog = format_dialog(messages, language)
     await edit_screen(
         callback,
@@ -348,7 +339,7 @@ async def close_user_appeal(callback: CallbackQuery, state: FSMContext) -> None:
             dialog=dialog,
             status=appeal_status(appeal, language),
         ),
-        appeal_keyboard(callback.from_user.id, language, 0, appeal.id, True, any(message.file_id for message in messages)),
+        appeal_keyboard(callback.from_user.id, language, offset or 0, appeal.id, True, bool(await get_appeal_messages(appeal.id, limit=1, attachments_only=True))),
     )
     await callback.answer(translate("support.closed_success", language))
     await callback.message.answer(
@@ -392,7 +383,12 @@ async def send_user_attachments(callback: CallbackQuery, bot: Bot) -> None:
     if appeal is None:
         await callback.answer(translate("error.not_found", language), show_alert=True)
         return
-    attachments = [message for message in await get_appeal_messages(appeal.id, limit=50) if message.file_id]
+    attachments = await get_appeal_messages(appeal.id, limit=50, attachments_only=True)
+    failed = 0
     for item in attachments:
-        await send_attachment(bot, callback.from_user.id, item.content_type, item.file_id, item.text)
-    await callback.answer(translate("support.attachments_sent", language, count=len(attachments)))
+        try:
+            await send_attachment(bot, callback.from_user.id, item.content_type, item.file_id, item.text)
+        except TelegramBadRequest:
+            failed += 1
+    key = "support.attachments_partial" if failed else "support.attachments_sent"
+    await callback.answer(translate(key, language, count=len(attachments) - failed, failed=failed))

@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import case, func, select, update
 
@@ -125,7 +125,20 @@ def _admin_query(filter_name: str):
     count_statement = select(func.count()).select_from(appeals)
     if filter_name in {"pending", "new"}:
         condition = appeals.c.workflow_status.in_(("new", "in_progress"))
-        order = (appeals.c.updated_at.desc(), appeals.c.id.desc())
+        messages = appeal_messages
+        last_reply = messages.alias("last_reply")
+        last_admin_id = (
+            select(func.max(last_reply.c.id))
+            .where(last_reply.c.appeal_id == appeals.c.id, last_reply.c.sender_role == "admin")
+            .correlate(appeals).scalar_subquery()
+        )
+        first_unanswered = (
+            select(messages.c.created_at)
+            .where(messages.c.appeal_id == appeals.c.id, messages.c.sender_role == "user",
+                   messages.c.id > func.coalesce(last_admin_id, 0))
+            .order_by(messages.c.id).limit(1).correlate(appeals).scalar_subquery()
+        )
+        order = (func.coalesce(first_unanswered, appeals.c.updated_at), appeals.c.id)
     elif filter_name in CATEGORIES:
         condition = (appeals.c.category == filter_name) & (appeals.c.workflow_status != "closed")
         order = (appeals.c.updated_at.desc(), appeals.c.id.desc())
@@ -155,14 +168,19 @@ async def get_admin_appeal(appeal_id: int) -> Appeal | None:
     return _appeal(row)
 
 
-async def answer_appeal(appeal_id: int, answer: str, admin_id: int = 0) -> Appeal | None:
+async def answer_appeal(appeal_id: int, answer: str, admin_id: int = 0, *, expected_update: str | None = None) -> Appeal | None:
     now = datetime.now(UTC)
     statement = (
         update(appeals)
         .where((appeals.c.id == appeal_id) & (appeals.c.workflow_status != "closed"))
-        .values(status=True, answer=answer, answered_at=now, workflow_status="waiting_user", updated_at=now)
+        .values(
+            status=True, answer=answer, answered_at=now, workflow_status="waiting_user",
+            updated_at=func.greatest(now, appeals.c.updated_at + timedelta(microseconds=1)),
+        )
         .returning(*APPEAL_COLUMNS)
     )
+    if expected_update is not None:
+        statement = statement.where(appeals.c.updated_at == datetime.fromisoformat(expected_update))
     async with get_database_engine().begin() as connection:
         row = (await connection.execute(statement)).one_or_none()
         if row is None:
@@ -203,7 +221,7 @@ async def count_open_appeals_by_category() -> dict[str, int]:
     return counts
 
 
-async def get_appeal_messages(appeal_id: int, limit: int = 8) -> list[AppealMessage]:
+async def get_appeal_messages(appeal_id: int, limit: int = 8, *, attachments_only: bool = False) -> list[AppealMessage]:
     columns = (
         appeal_messages.c.id,
         appeal_messages.c.appeal_id,
@@ -215,15 +233,11 @@ async def get_appeal_messages(appeal_id: int, limit: int = 8) -> list[AppealMess
         appeal_messages.c.file_id,
         appeal_messages.c.file_name,
     )
+    query = select(*columns).where(appeal_messages.c.appeal_id == appeal_id)
+    if attachments_only:
+        query = query.where(appeal_messages.c.file_id.is_not(None))
     async with get_database_engine().connect() as connection:
-        rows = (
-            await connection.execute(
-                select(*columns)
-                .where(appeal_messages.c.appeal_id == appeal_id)
-                .order_by(appeal_messages.c.id.desc())
-                .limit(max(limit, 1))
-            )
-        ).all()
+        rows = (await connection.execute(query.order_by(appeal_messages.c.id.desc()).limit(max(limit, 1)))).all()
     return [AppealMessage(*row[:5], _timestamp(row[5]) or "", *row[6:]) for row in reversed(rows)]
 
 
@@ -245,7 +259,7 @@ async def add_user_message(
         )
         .values(
             workflow_status=case((appeals.c.workflow_status == "new", "new"), else_="in_progress"),
-            updated_at=now,
+            updated_at=func.greatest(now, appeals.c.updated_at + timedelta(microseconds=1)),
         )
         .returning(*APPEAL_COLUMNS)
     )

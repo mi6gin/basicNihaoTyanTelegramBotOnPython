@@ -30,3 +30,19 @@ class LocalizationTests(unittest.TestCase):
 
     def test_unknown_language_falls_back_to_russian(self) -> None:
         self.assertEqual(translate("command.start", "kk"), translate("command.start", "ru"))
+
+
+def test_regional_language_and_recent_dialog():
+    from nihao_tyan.i18n import telegram_language
+    from nihao_tyan.storage.models import AppealMessage
+    from nihao_tyan.telegram.presentation import format_dialog
+
+    assert telegram_language("en-US") == "en"
+    messages = [AppealMessage(i, 1, 7, "user", f"Message {i}", "2026-10-01T10:00:00+00:00", "text", None, None) for i in range(9)]
+    dialog = format_dialog(messages, "en")
+    assert "Recent messages shown: 8" in dialog
+    assert "Message 0" not in dialog
+    assert "User · 01.10 10:00 UTC\nMessage 8" in dialog
+    short = format_dialog(messages, "en", 80)
+    assert len(short) <= 80
+    assert short.endswith("User · 01.10 10:00 UTC\nMessage 8")

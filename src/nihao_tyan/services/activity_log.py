@@ -55,7 +55,7 @@ class DailyJournal:
 
     def prune(self) -> None:
         for path in self._daily_files()[:-MAX_DAILY_FILES]:
-            path.unlink()
+            path.unlink(missing_ok=True)
 
     def dates(self) -> list[str]:
         return [path.stem for path in reversed(self._daily_files())]
@@ -69,7 +69,8 @@ class DailyJournal:
         file_path = self.directory / f"{day}.jsonl"
         descriptor = os.open(file_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600)
         with os.fdopen(descriptor, "a", encoding="utf-8") as file:
-            os.fchmod(file.fileno(), 0o600)
+            if hasattr(os, "fchmod"):
+                os.fchmod(file.fileno(), 0o600)
             file.write(raw + "\n")
         self.prune()
 

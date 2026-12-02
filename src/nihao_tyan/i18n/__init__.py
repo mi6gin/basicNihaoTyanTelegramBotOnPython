@@ -8,7 +8,8 @@ LOCALES_DIRECTORY = Path(__file__).resolve().parent
 
 
 def telegram_language(language_code: str | None) -> str:
-    return language_code if language_code in SUPPORTED_LANGUAGES else "ru"
+    primary = (language_code or "").lower().partition("-")[0]
+    return primary if primary in SUPPORTED_LANGUAGES else "ru"
 
 
 @lru_cache(maxsize=2)

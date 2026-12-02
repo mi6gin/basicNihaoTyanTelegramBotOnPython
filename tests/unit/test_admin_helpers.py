@@ -45,7 +45,7 @@ class AdminAnswerTests(unittest.IsolatedAsyncioTestCase):
     async def test_answer_is_saved_and_user_is_notified(self) -> None:
         message = self.make_message("Solution")
         state = AsyncMock()
-        state.get_data.return_value = {"appeal_id": 5, "prompt_message_id": 9}
+        state.get_data.return_value = {"appeal_id": 5, "prompt_message_id": 9, "expected_update": "2026-01-01T00:00:00+00:00"}
         bot = AsyncMock()
         appeal = Appeal(
             5,
@@ -69,12 +69,31 @@ class AdminAnswerTests(unittest.IsolatedAsyncioTestCase):
         ):
             await admin.receive_admin_answer(message, state, bot)
 
-        answer.assert_called_once_with(5, "Solution", 42)
+        answer.assert_called_once_with(5, "Solution", 42, expected_update="2026-01-01T00:00:00+00:00")
         state.clear.assert_awaited_once()
         bot.delete_message.assert_awaited_once_with(42, 9)
         bot.send_message.assert_awaited_once()
         self.assertEqual(bot.send_message.await_args.args[0], 7)
         message.answer.assert_awaited_once()
+
+    async def test_conflict_preserves_draft_for_review(self) -> None:
+        message = self.make_message("My draft")
+        state, bot = AsyncMock(), AsyncMock()
+        state.get_data.return_value = {"appeal_id": 5, "expected_update": "2026-01-01T00:00:00+00:00"}
+        current = SimpleNamespace(id=5, user_id=7, workflow_status="in_progress", updated_at="2026-01-01T01:00:00+00:00")
+        bot.send_message.return_value.message_id = 17
+        with (
+            patch.object(admin, "sync_user", return_value="en"),
+            patch.object(admin, "answer_appeal", return_value=None),
+            patch.object(admin, "get_admin_appeal", return_value=current),
+            patch.object(admin, "get_appeal_messages", return_value=[]),
+            patch.object(admin, "settings", SimpleNamespace(admin_ids=(42,))),
+        ):
+            await admin.receive_admin_answer(message, state, bot)
+        state.clear.assert_not_awaited()
+        state.update_data.assert_awaited_once_with(expected_update=current.updated_at, quick_text="My draft", prompt_message_id=17, user_id=7)
+        self.assertEqual(bot.send_message.await_args.args[0], 42)
+        self.assertIn("My draft", bot.send_message.await_args.args[1])
 
     async def test_too_long_answer_keeps_state(self) -> None:
         message = self.make_message("x" * (MAX_ANSWER_LENGTH + 1))

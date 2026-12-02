@@ -8,7 +8,7 @@ from aiogram.types import CallbackQuery, FSInputFile, Message
 
 from nihao_tyan.services.activity_log import TIMEZONE, get_journal, record_event
 from nihao_tyan.telegram.callbacks import Callback
-from nihao_tyan.telegram.common import authorize_callback, edit_screen, sync_user
+from nihao_tyan.telegram.common import authorize_callback, edit_screen, send_attachment, sync_user
 from nihao_tyan.telegram.constants import CATEGORIES, MAX_ANSWER_LENGTH, QUICK_REPLY_KEYS
 from nihao_tyan.telegram.keyboards.admin import (
     admin_appeal_keyboard,
@@ -60,13 +60,6 @@ async def notify_user_about_answer(bot: Bot, appeal: Appeal, answer: str) -> boo
         return False
 
 
-async def send_stored_attachment(bot: Bot, chat_id: int, content_type: str, file_id: str, caption: str) -> None:
-    if content_type == "photo":
-        await bot.send_photo(chat_id, file_id, caption=caption)
-    elif content_type == "document":
-        await bot.send_document(chat_id, file_id, caption=caption)
-
-
 async def authorize_admin(callback: CallbackQuery) -> tuple[str, Callback] | None:
     authorized = await authorize_callback(callback)
     if authorized is None:
@@ -103,7 +96,7 @@ def admin_appeal_view_text(appeal: Appeal, messages: list, language: str) -> str
         user_id=appeal.user_id,
         category=appeal_category(appeal.category, language),
         dialog=format_dialog(messages, language),
-        status=appeal_status(appeal, language),
+        status=appeal_status(appeal, language, admin=True),
     )
     if appeal.workflow_status == "closed":
         rating = translate("admin.rating_none" if appeal.rating is None else "support.rating_yes" if appeal.rating == 1 else "support.rating_no", language)
@@ -120,8 +113,8 @@ async def current_admin_answer(callback: CallbackQuery, state: FSMContext, appea
     return draft
 
 
-async def save_admin_answer(bot: Bot, appeal_id: int, answer_text: str, admin_id: int) -> tuple[Appeal | None, bool]:
-    appeal = await answer_appeal(appeal_id, answer_text, admin_id)
+async def save_admin_answer(bot: Bot, appeal_id: int, answer_text: str, admin_id: int, expected_update: str) -> tuple[Appeal | None, bool]:
+    appeal = await answer_appeal(appeal_id, answer_text, admin_id, expected_update=expected_update)
     if appeal is None:
         return None, False
     record_event("appeal_answered", appeal_id=appeal.id, admin_id=admin_id, user_id=appeal.user_id, category=appeal.category)
@@ -338,7 +331,7 @@ async def list_admin_appeals(callback: CallbackQuery) -> None:
             keyboard = admin_menu_keyboard(callback.from_user.id, language)
         await edit_screen(callback, text, keyboard)
     else:
-        status = appeal_status(appeal, language)
+        status = appeal_status(appeal, language, admin=True)
         created_at = datetime.fromisoformat(appeal.created_at).strftime("%d.%m.%Y %H:%M UTC")
         await edit_screen(
             callback,
@@ -384,7 +377,7 @@ async def view_admin_appeal(callback: CallbackQuery) -> None:
         await callback.answer(translate("error.not_found", language), show_alert=True)
         return
     _, filter_name, offset = position
-    messages = await get_appeal_messages(appeal.id)
+    messages = await get_appeal_messages(appeal.id, limit=9)
     await edit_screen(
         callback,
         admin_appeal_view_text(appeal, messages, language),
@@ -395,7 +388,7 @@ async def view_admin_appeal(callback: CallbackQuery) -> None:
             filter_name,
             offset,
             appeal.workflow_status != "closed",
-            any(message.file_id for message in messages),
+            bool(await get_appeal_messages(appeal.id, limit=1, attachments_only=True)),
         ),
     )
     await callback.answer()
@@ -420,7 +413,10 @@ async def request_admin_answer(callback: CallbackQuery, state: FSMContext) -> No
         admin_reply_templates_keyboard(callback.from_user.id, language, appeal.id),
     )
     await state.set_state(AdminState.waiting_for_answer)
-    await state.update_data(appeal_id=appeal.id, prompt_message_id=prompt_message_id)
+    await state.set_data({
+        "appeal_id": appeal.id, "prompt_message_id": prompt_message_id,
+        "expected_update": appeal.updated_at, "user_id": appeal.user_id,
+    })
     await callback.answer()
 
 
@@ -435,10 +431,12 @@ async def choose_admin_quick_reply(callback: CallbackQuery, state: FSMContext) -
         await callback.answer(translate("admin.answer_expired", language), show_alert=True)
         return
     appeal_id, key = int(parts[0]), parts[1]
-    if await current_admin_answer(callback, state, appeal_id) is None:
+    draft = await current_admin_answer(callback, state, appeal_id)
+    if draft is None:
         await callback.answer(translate("admin.answer_expired", language), show_alert=True)
         return
-    answer_text = translate(f"admin.quick_text_{key}", language)
+    recipient_language = await get_user_language(draft["user_id"]) if "user_id" in draft else language
+    answer_text = translate(f"admin.quick_text_{key}", recipient_language)
     prompt_message_id = await edit_screen(
         callback,
         translate("admin.quick_preview", language, text=answer_text),
@@ -468,6 +466,17 @@ async def edit_admin_quick_reply(callback: CallbackQuery, state: FSMContext) -> 
     await callback.answer()
 
 
+async def review_changed_answer(bot: Bot, state: FSMContext, admin_id: int, language: str, appeal_id: int, text: str) -> bool:
+    appeal = await get_admin_appeal(appeal_id)
+    if appeal is None or appeal.workflow_status == "closed":
+        return False
+    messages = await get_appeal_messages(appeal_id, limit=9)
+    preview = translate("admin.changed_draft", language, dialog=format_dialog(messages, language, 1800), text=text)
+    prompt = await bot.send_message(admin_id, preview, reply_markup=admin_quick_preview_keyboard(admin_id, language, appeal_id))
+    await state.update_data(expected_update=appeal.updated_at, quick_text=text, prompt_message_id=prompt.message_id, user_id=appeal.user_id)
+    return True
+
+
 @router.callback_query(lambda query: (query.data or "").startswith("adminquicksend:"))
 async def send_admin_quick_reply(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
     authorized = await authorize_admin(callback)
@@ -480,8 +489,12 @@ async def send_admin_quick_reply(callback: CallbackQuery, state: FSMContext, bot
     if not isinstance(answer_text, str) or not answer_text or len(answer_text) > MAX_ANSWER_LENGTH:
         await callback.answer(translate("admin.answer_expired", language), show_alert=True)
         return
+    version = draft.get("expected_update")
+    appeal, notification_sent = await save_admin_answer(bot, appeal_id, answer_text, callback.from_user.id, version) if version else (None, False)
+    if appeal is None and await review_changed_answer(bot, state, callback.from_user.id, language, appeal_id, answer_text):
+        await callback.answer()
+        return
     await state.clear()
-    appeal, notification_sent = await save_admin_answer(bot, appeal_id, answer_text, callback.from_user.id)
     result_key = "admin.answer_saved" if notification_sent else "admin.answer_saved_no_notification"
     text = translate(result_key, language, number=appeal.id) if appeal else translate("admin.already_answered", language)
     await edit_screen(callback, text, admin_menu_keyboard(callback.from_user.id, language))
@@ -511,7 +524,7 @@ async def cancel_admin_answer(callback: CallbackQuery, state: FSMContext) -> Non
             admin_menu_keyboard(callback.from_user.id, language),
         )
     else:
-        messages = await get_appeal_messages(appeal.id)
+        messages = await get_appeal_messages(appeal.id, limit=9)
         await edit_screen(
             callback,
             admin_appeal_view_text(appeal, messages, language),
@@ -522,7 +535,7 @@ async def cancel_admin_answer(callback: CallbackQuery, state: FSMContext) -> Non
                 "all",
                 0,
                 appeal.workflow_status != "closed",
-                any(message.file_id for message in messages),
+                bool(await get_appeal_messages(appeal.id, limit=1, attachments_only=True)),
             ),
         )
     await callback.answer()
@@ -550,7 +563,13 @@ async def receive_admin_answer(message: Message, state: FSMContext, bot: Bot) ->
         return
     state_data = await state.get_data()
     appeal_id = state_data.get("appeal_id")
-    appeal, notification_sent = await save_admin_answer(bot, appeal_id, answer_text, message.from_user.id) if isinstance(appeal_id, int) else (None, False)
+    version = state_data.get("expected_update")
+    appeal, notification_sent = None, False
+    if isinstance(appeal_id, int):
+        if version:
+            appeal, notification_sent = await save_admin_answer(bot, appeal_id, answer_text, message.from_user.id, version)
+        if appeal is None and await review_changed_answer(bot, state, message.from_user.id, language, appeal_id, answer_text):
+            return
     await state.clear()
     if appeal is None:
         await message.answer(translate("admin.already_answered", language), reply_markup=admin_menu_keyboard(message.from_user.id, language))
@@ -588,7 +607,8 @@ async def close_admin_appeal(callback: CallbackQuery, state: FSMContext, bot: Bo
         await callback.answer(translate("support.closed", language), show_alert=True)
         return
     record_event("appeal_closed", appeal_id=appeal.id, admin_id=callback.from_user.id, user_id=appeal.user_id, closed_by="admin", category=appeal.category)
-    await state.clear()
+    if await state.get_state() == AdminState.waiting_for_answer.state and (await state.get_data()).get("appeal_id") == appeal.id:
+        await state.clear()
     try:
         user_language = await get_user_language(appeal.user_id)
         await bot.send_message(
@@ -621,7 +641,12 @@ async def send_admin_attachments(callback: CallbackQuery, bot: Bot) -> None:
     if appeal is None:
         await callback.answer(translate("error.not_found", language), show_alert=True)
         return
-    attachments = [message for message in await get_appeal_messages(appeal.id, limit=50) if message.file_id]
+    attachments = await get_appeal_messages(appeal.id, limit=50, attachments_only=True)
+    failed = 0
     for item in attachments:
-        await send_stored_attachment(bot, callback.from_user.id, item.content_type, item.file_id, item.text)
-    await callback.answer(translate("support.attachments_sent", language, count=len(attachments)))
+        try:
+            await send_attachment(bot, callback.from_user.id, item.content_type, item.file_id, item.text)
+        except TelegramBadRequest:
+            failed += 1
+    key = "support.attachments_partial" if failed else "support.attachments_sent"
+    await callback.answer(translate(key, language, count=len(attachments) - failed, failed=failed))

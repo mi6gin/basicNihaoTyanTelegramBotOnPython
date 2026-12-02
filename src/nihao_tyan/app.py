@@ -1,6 +1,7 @@
 import logging
 
 from aiogram import Bot, Dispatcher
+from aiogram.fsm.storage.memory import SimpleEventIsolation
 from aiogram.types import BotCommand
 from sqlalchemy import text
 
@@ -30,7 +31,7 @@ async def run_bot() -> None:
         set_database_engine(engine)
         async with engine.connect() as connection:
             await connection.execute(text("SELECT 1"))
-        dispatcher = Dispatcher(storage=PostgreSQLStorage(engine))
+        dispatcher = Dispatcher(storage=PostgreSQLStorage(engine), events_isolation=SimpleEventIsolation())
         dispatcher.update.outer_middleware(IncomingUpdateMiddleware())
         dispatcher.include_routers(commands_router, handlers_router)
         await bot.set_my_commands(

@@ -62,10 +62,12 @@ async def authorize_broadcast_message(message: Message) -> str | None:
 
 
 def valid_button_url(value: str) -> bool:
-    if not value or len(value) > MAX_BUTTON_URL_LENGTH or any(character.isspace() for character in value):
+    if not value or len(value) > MAX_BUTTON_URL_LENGTH or any(character.isspace() or not character.isprintable() for character in value):
         return False
     try:
         parsed = urlsplit(value)
+        if parsed.port == 0:
+            return False
         return parsed.scheme in {"http", "https"} and bool(parsed.hostname) and parsed.username is None and parsed.password is None
     except ValueError:
         return False
@@ -376,10 +378,11 @@ async def receive_broadcast_text(message: Message, state: FSMContext) -> None:
     await state.update_data(text=text)
     if draft.get("kind") == "ad":
         await state.set_state(AdminState.waiting_for_broadcast_button)
-        await message.answer(
+        prompt = await message.answer(
             translate("broadcast.button_prompt", language, limit=MAX_BUTTON_TEXT_LENGTH),
             reply_markup=broadcast_cancel_keyboard(message.from_user.id, language),
         )
+        await state.update_data(screen_message_id=prompt.message_id)
     elif draft.get("kind") == "news":
         await show_broadcast_preview(message, state, language)
     else:
@@ -398,10 +401,11 @@ async def receive_broadcast_button(message: Message, state: FSMContext) -> None:
         return
     await state.update_data(button_text=button_text)
     await state.set_state(AdminState.waiting_for_broadcast_url)
-    await message.answer(
+    prompt = await message.answer(
         translate("broadcast.url_prompt", language),
         reply_markup=broadcast_cancel_keyboard(message.from_user.id, language),
     )
+    await state.update_data(screen_message_id=prompt.message_id)
 
 
 @router.message(AdminState.waiting_for_broadcast_url, F.text)

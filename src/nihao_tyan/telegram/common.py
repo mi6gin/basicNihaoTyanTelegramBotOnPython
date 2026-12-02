@@ -1,3 +1,4 @@
+from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message, User
 
@@ -49,3 +50,14 @@ async def edit_screen(
             sent = await callback.message.answer(screen_text, reply_markup=keyboard)
             return sent.message_id
         return callback.message.message_id
+
+
+async def send_attachment(bot: Bot, chat_id: int, content_type: str, file_id: str | None, caption: str | None = None) -> None:
+    if not file_id:
+        return
+    if caption and len(caption) > 1024:
+        caption = caption[:1023] + "…"
+    if content_type == "photo":
+        await bot.send_photo(chat_id, file_id, caption=caption)
+    elif content_type == "document":
+        await bot.send_document(chat_id, file_id, caption=caption)

@@ -1,3 +1,4 @@
+import asyncio
 import os
 import unittest
 
@@ -103,6 +104,24 @@ class StorageTests(unittest.IsolatedAsyncioTestCase):
         messages = await appeals.get_appeal_messages(technical)
         self.assertEqual([message.content_type for message in messages], ["photo", "document"])
         self.assertEqual(messages[1].file_name, "error.log")
+
+    async def test_followups_keep_queue_position_and_invalidate_drafts(self) -> None:
+        await self.add_user(7)
+        first = await appeals.create_appeal(7, "First", "photo", "photo-id")
+        second = await appeals.create_appeal(7, "Second")
+        initial = await appeals.get_admin_appeal(first)
+        current = await appeals.add_user_message(7, first, "More details")
+        self.assertEqual((await appeals.get_admin_appeal_at(0, "pending"))[0].id, first)
+        self.assertIsNone(await appeals.answer_appeal(first, "Stale", 42, expected_update=initial.updated_at))
+        replies = await asyncio.gather(
+            appeals.answer_appeal(first, "A", 42, expected_update=current.updated_at),
+            appeals.answer_appeal(first, "B", 43, expected_update=current.updated_at),
+        )
+        self.assertEqual(sum(reply is not None for reply in replies), 1)
+        await appeals.add_user_message(7, first, "One more question")
+        self.assertEqual((await appeals.get_admin_appeal_at(0, "pending"))[0].id, second)
+        files = await appeals.get_appeal_messages(first, limit=1, attachments_only=True)
+        self.assertEqual([item.file_id for item in files], ["photo-id"])
 
     async def test_fsm_state_and_data_survive_new_storage_instance(self) -> None:
         key = StorageKey(bot_id=1, chat_id=2, user_id=3)

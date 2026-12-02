@@ -201,18 +201,19 @@ def admin_appeals_keyboard(
     appeal_id: int,
     filter_name: str,
 ) -> InlineKeyboardMarkup:
+    pending = filter_name in {"pending", "new"}
     navigation = []
     if offset > 0:
         navigation.append(
             InlineKeyboardButton(
-                text=translate("button.newer", language),
+                text=translate("button.previous" if pending else "button.newer", language),
                 callback_data=Callback("adminlist", user_id, f"{filter_name}.{offset - 1}").pack(),
             )
         )
     if offset + 1 < count:
         navigation.append(
             InlineKeyboardButton(
-                text=translate("button.older", language),
+                text=translate("button.next" if pending else "button.older", language),
                 callback_data=Callback("adminlist", user_id, f"{filter_name}.{offset + 1}").pack(),
             )
         )
