@@ -1,8 +1,8 @@
 import string
 import unittest
 
-from nihao_tyan.telegram.callbacks import Callback
 from nihao_tyan.i18n import _load_language, translate
+from nihao_tyan.telegram.callbacks import Callback
 
 
 class CallbackTests(unittest.TestCase):

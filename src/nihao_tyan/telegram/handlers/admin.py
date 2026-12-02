@@ -6,7 +6,21 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, FSInputFile, Message
 
+from nihao_tyan.config import settings
+from nihao_tyan.i18n import translate
 from nihao_tyan.services.activity_log import TIMEZONE, get_journal, record_event
+from nihao_tyan.storage.appeals import (
+    answer_appeal,
+    close_appeal,
+    count_open_appeals_by_category,
+    count_pending_appeals,
+    get_admin_appeal,
+    get_admin_appeal_at,
+    get_appeal_messages,
+)
+from nihao_tyan.storage.chats import count_active_chats, get_chat_at
+from nihao_tyan.storage.models import Appeal
+from nihao_tyan.storage.users import get_user_at, get_user_language
 from nihao_tyan.telegram.callbacks import Callback
 from nihao_tyan.telegram.common import authorize_callback, edit_screen, send_attachment, sync_user
 from nihao_tyan.telegram.constants import CATEGORIES, MAX_ANSWER_LENGTH, QUICK_REPLY_KEYS
@@ -27,20 +41,6 @@ from nihao_tyan.telegram.keyboards.admin import (
 from nihao_tyan.telegram.keyboards.support import created_keyboard, rating_keyboard
 from nihao_tyan.telegram.presentation import appeal_category, appeal_status, format_dialog, format_journal_entry
 from nihao_tyan.telegram.states import AdminState
-from nihao_tyan.i18n import translate
-from nihao_tyan.config import settings
-from nihao_tyan.storage.appeals import (
-    answer_appeal,
-    close_appeal,
-    count_open_appeals_by_category,
-    count_pending_appeals,
-    get_admin_appeal,
-    get_admin_appeal_at,
-    get_appeal_messages,
-)
-from nihao_tyan.storage.chats import count_active_chats, get_chat_at
-from nihao_tyan.storage.models import Appeal
-from nihao_tyan.storage.users import get_user_at, get_user_language
 
 logger = logging.getLogger(__name__)
 router = Router(name="admin")

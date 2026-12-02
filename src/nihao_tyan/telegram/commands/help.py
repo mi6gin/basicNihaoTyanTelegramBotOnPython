@@ -2,8 +2,8 @@ from aiogram import Router
 from aiogram.filters import Command
 from aiogram.types import Message
 
-from nihao_tyan.telegram.common import sync_user
 from nihao_tyan.i18n import translate
+from nihao_tyan.telegram.common import sync_user
 
 router = Router(name="help_command")
 

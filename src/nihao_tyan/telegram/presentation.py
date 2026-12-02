@@ -2,9 +2,9 @@ import json
 from datetime import UTC, datetime
 from typing import Any
 
-from nihao_tyan.telegram.constants import LEGACY_CATEGORIES
 from nihao_tyan.i18n import translate
 from nihao_tyan.storage.models import Appeal, AppealMessage
+from nihao_tyan.telegram.constants import LEGACY_CATEGORIES
 
 
 def appeal_status(appeal: Appeal, language: str, *, admin: bool = False) -> str:

@@ -2,9 +2,9 @@ from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message, User
 
-from nihao_tyan.telegram.callbacks import Callback
 from nihao_tyan.i18n import telegram_language, translate
 from nihao_tyan.storage.users import save_user
+from nihao_tyan.telegram.callbacks import Callback
 
 
 async def sync_user(user: User) -> str:

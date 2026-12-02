@@ -10,12 +10,12 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.methods import SendDocument
 from aiogram.types import Chat, Message, User
 
+from nihao_tyan.storage.models import Appeal
 from nihao_tyan.telegram import common
 from nihao_tyan.telegram.callbacks import Callback
 from nihao_tyan.telegram.handlers import admin, broadcast, main_menu, support
 from nihao_tyan.telegram.keyboards.main_menu import main_menu_keyboard
 from nihao_tyan.telegram.states import AdminState, SupportState
-from nihao_tyan.storage.models import Appeal
 
 
 def run(coroutine):
@@ -290,6 +290,7 @@ def test_rating_button_is_bound_to_appeal_owner(monkeypatch):
 def test_broadcast_distinguishes_invalid_content_from_unreachable_chat(monkeypatch):
     from aiogram.exceptions import TelegramBadRequest
     from aiogram.methods import SendMessage
+
     from nihao_tyan.services import broadcast as delivery
 
     method = SendMessage(chat_id=1, text="Test")
@@ -302,3 +303,80 @@ def test_broadcast_distinguishes_invalid_content_from_unreachable_chat(monkeypat
     monkeypatch.setattr(delivery, "SEND_INTERVAL_SECONDS", 0)
     result = run(delivery.deliver_broadcast(bot, 42, "news", "Test", 0, 3, "selected", (1, 2, 3)))
     assert (result.sent, result.unavailable, result.failed) == (1, 1, 1)
+
+
+def test_broadcast_audience_reminder_updates_active_screen(monkeypatch):
+    monkeypatch.setattr(broadcast, "authorize_broadcast_message", AsyncMock(return_value="ru"))
+    state = AsyncMock()
+    message = SimpleNamespace(from_user=SimpleNamespace(id=101), answer=AsyncMock())
+    message.answer.return_value.message_id = 33
+
+    run(broadcast.remind_broadcast_audience(message, state))
+
+    state.update_data.assert_awaited_once_with(screen_message_id=33)
+    assert broadcast.is_current_broadcast_screen(make_callback("broadcastto", message_id=33, value="all"), {"screen_message_id": 33})
+
+
+def test_confirm_broadcast_runs_in_background_and_releases_lock(monkeypatch):
+    from nihao_tyan.services import broadcast as delivery
+
+    async def scenario():
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def fake_deliver(*args, **kwargs):
+            started.set()
+            await release.wait()
+            return delivery.BroadcastResult(sent=2, unavailable=1, failed=0)
+
+        callback = make_callback("broadcastsend", chat_type="private", message_id=21)
+        state = AsyncMock()
+        state.get_state.return_value = AdminState.waiting_for_broadcast_confirmation.state
+        state.get_data.return_value = {
+            "confirm_message_id": 21,
+            "kind": "news",
+            "audience": "selected",
+            "selected_ids": [1, 2, 3],
+            "text": "Hello",
+        }
+        bot = AsyncMock()
+        monkeypatch.setattr(broadcast, "settings", SimpleNamespace(admin_ids={101}))
+        monkeypatch.setattr(broadcast, "edit_screen", AsyncMock())
+        monkeypatch.setattr(broadcast, "deliver_broadcast", fake_deliver)
+
+        await broadcast.confirm_broadcast(callback, state, bot)
+
+        assert delivery.broadcast_lock.locked()
+        assert len(delivery.active_broadcast_tasks) == 1
+        await started.wait()
+        release.set()
+        await asyncio.gather(*tuple(delivery.active_broadcast_tasks))
+        assert not delivery.broadcast_lock.locked()
+        assert not delivery.active_broadcast_tasks
+        bot.send_message.assert_awaited_once()
+        assert "2" in bot.send_message.await_args.args[1]
+
+    run(scenario())
+
+
+def test_followup_deletes_prompt_message(monkeypatch):
+    message = SimpleNamespace(
+        from_user=User(id=101, is_bot=False, first_name="User"),
+        chat=Chat(id=101, type="private"),
+        text="More details",
+        photo=None,
+        document=None,
+        answer=AsyncMock(),
+    )
+    state = AsyncMock()
+    state.get_data.return_value = {"appeal_id": 5, "prompt_message_id": 44}
+    bot = AsyncMock()
+    appeal = Appeal(5, 101, "Initial", 0, None, "2026-01-01T00:00:00+00:00", None, "in_progress", None, None, "technical")
+    monkeypatch.setattr(support, "sync_user", AsyncMock(return_value="ru"))
+    monkeypatch.setattr(support, "add_user_message", AsyncMock(return_value=appeal))
+    monkeypatch.setattr(support, "settings", SimpleNamespace(admin_ids=frozenset()))
+
+    run(support.receive_followup(message, state, bot))
+
+    state.clear.assert_awaited_once()
+    bot.delete_message.assert_awaited_once_with(101, 44)

@@ -6,15 +6,9 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
-from nihao_tyan.services.activity_log import record_event
-from nihao_tyan.telegram.common import authorize_callback, edit_screen, send_attachment, sync_user
-from nihao_tyan.telegram.constants import CATEGORIES, MAX_APPEAL_LENGTH
-from nihao_tyan.telegram.keyboards.admin import admin_notice_keyboard
-from nihao_tyan.telegram.keyboards.support import appeal_keyboard, appeals_keyboard, cancel_keyboard, category_keyboard, created_keyboard, rating_keyboard, support_keyboard
-from nihao_tyan.telegram.presentation import appeal_category, appeal_status, format_dialog
-from nihao_tyan.telegram.states import SupportState
-from nihao_tyan.i18n import translate
 from nihao_tyan.config import settings
+from nihao_tyan.i18n import translate
+from nihao_tyan.services.activity_log import record_event
 from nihao_tyan.storage.appeals import (
     add_user_message,
     close_appeal,
@@ -26,6 +20,20 @@ from nihao_tyan.storage.appeals import (
     rate_closed_appeal,
 )
 from nihao_tyan.storage.users import get_user_language
+from nihao_tyan.telegram.common import authorize_callback, edit_screen, send_attachment, sync_user
+from nihao_tyan.telegram.constants import CATEGORIES, MAX_APPEAL_LENGTH
+from nihao_tyan.telegram.keyboards.admin import admin_notice_keyboard
+from nihao_tyan.telegram.keyboards.support import (
+    appeal_keyboard,
+    appeals_keyboard,
+    cancel_keyboard,
+    category_keyboard,
+    created_keyboard,
+    rating_keyboard,
+    support_keyboard,
+)
+from nihao_tyan.telegram.presentation import appeal_category, appeal_status, format_dialog
+from nihao_tyan.telegram.states import SupportState
 
 logger = logging.getLogger(__name__)
 router = Router(name="support")
@@ -294,6 +302,12 @@ async def receive_followup(message: Message, state: FSMContext, bot: Bot) -> Non
         return
     record_event("appeal_followup", appeal_id=appeal.id, user_id=message.from_user.id, category=appeal.category, content_type=content_type)
     await state.clear()
+    prompt_message_id = state_data.get("prompt_message_id")
+    if prompt_message_id:
+        try:
+            await bot.delete_message(message.chat.id, prompt_message_id)
+        except TelegramBadRequest:
+            pass
     await message.answer(
         translate("support.followup_saved", language, number=appeal.id),
         reply_markup=created_keyboard(message.from_user.id, language),
@@ -339,7 +353,14 @@ async def close_user_appeal(callback: CallbackQuery, state: FSMContext) -> None:
             dialog=dialog,
             status=appeal_status(appeal, language),
         ),
-        appeal_keyboard(callback.from_user.id, language, offset or 0, appeal.id, True, bool(await get_appeal_messages(appeal.id, limit=1, attachments_only=True))),
+        appeal_keyboard(
+            callback.from_user.id,
+            language,
+            offset or 0,
+            appeal.id,
+            True,
+            bool(await get_appeal_messages(appeal.id, limit=1, attachments_only=True)),
+        ),
     )
     await callback.answer(translate("support.closed_success", language))
     await callback.message.answer(

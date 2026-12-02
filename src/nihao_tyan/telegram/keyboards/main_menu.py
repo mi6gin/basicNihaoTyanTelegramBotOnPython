@@ -1,8 +1,8 @@
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-from nihao_tyan.telegram.callbacks import Callback
-from nihao_tyan.i18n import translate
 from nihao_tyan.config import settings
+from nihao_tyan.i18n import translate
+from nihao_tyan.telegram.callbacks import Callback
 
 
 def main_menu_keyboard(user_id: int, language: str, *, private_chat: bool = True) -> InlineKeyboardMarkup:

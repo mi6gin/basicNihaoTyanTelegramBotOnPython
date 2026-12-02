@@ -2,11 +2,11 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from nihao_tyan.storage.models import Appeal
 from nihao_tyan.telegram.constants import MAX_ANSWER_LENGTH
 from nihao_tyan.telegram.handlers import admin
 from nihao_tyan.telegram.handlers.admin import parse_appeal_position, parse_list_position
 from nihao_tyan.telegram.keyboards.admin import admin_categories_keyboard, admin_empty_category_keyboard, admin_menu_keyboard
-from nihao_tyan.storage.models import Appeal
 
 
 class AdminCallbackParsingTests(unittest.TestCase):

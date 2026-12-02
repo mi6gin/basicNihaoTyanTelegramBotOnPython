@@ -7,8 +7,8 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import nihao_tyan.services.activity_log as activity_log
-from nihao_tyan.services.activity_log import AdminErrorHandler, DailyJournal, JournalErrorHandler
 from nihao_tyan.config import settings
+from nihao_tyan.services.activity_log import AdminErrorHandler, DailyJournal, JournalErrorHandler
 
 
 class ErrorReportingTests(unittest.IsolatedAsyncioTestCase):

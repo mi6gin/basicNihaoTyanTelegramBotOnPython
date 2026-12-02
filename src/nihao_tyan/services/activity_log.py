@@ -6,9 +6,9 @@ import logging
 import os
 import re
 import sys
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -18,12 +18,12 @@ from aiogram import BaseMiddleware, Bot
 from aiogram.types import BufferedInputFile, Message, Update
 from sqlalchemy.exc import SQLAlchemyError
 
-from nihao_tyan.telegram.constants import CATEGORIES
-from nihao_tyan.i18n import telegram_language
 from nihao_tyan.config import settings
-from nihao_tyan.storage.database import DATA_DIRECTORY
+from nihao_tyan.i18n import telegram_language
 from nihao_tyan.storage.chats import save_chat
+from nihao_tyan.storage.database import DATA_DIRECTORY
 from nihao_tyan.storage.users import save_user
+from nihao_tyan.telegram.constants import CATEGORIES
 
 TIMEZONE = ZoneInfo("Asia/Almaty")
 FILE_NAME = re.compile(r"^\d{4}-\d{2}-\d{2}\.jsonl$")
@@ -38,6 +38,7 @@ class DailyJournal:
     def __init__(self, directory: Path, now: Callable[[], datetime] | None = None) -> None:
         self.directory = directory
         self.now = now or (lambda: datetime.now(TIMEZONE))
+        self._last_pruned_day: str | None = None
 
     def _daily_files(self) -> list[Path]:
         if not self.directory.exists():
@@ -72,7 +73,9 @@ class DailyJournal:
             if hasattr(os, "fchmod"):
                 os.fchmod(file.fileno(), 0o600)
             file.write(raw + "\n")
-        self.prune()
+        if self._last_pruned_day != day:
+            self.prune()
+            self._last_pruned_day = day
 
     def summary(self, day: str) -> dict[str, Any]:
         counters: Counter[str] = Counter()
@@ -111,14 +114,16 @@ class DailyJournal:
                     yield item
 
     def entry(self, day: str, offset: int) -> tuple[dict[str, Any] | None, int]:
-        count = sum(1 for _ in self._records(day))
-        if offset < 0 or offset >= count:
+        if offset < 0:
+            return None, sum(1 for _ in self._records(day))
+        window: deque[dict[str, Any]] = deque(maxlen=offset + 1)
+        count = 0
+        for item in self._records(day):
+            count += 1
+            window.append(item)
+        if offset >= count:
             return None, count
-        target = count - offset - 1
-        for index, item in enumerate(self._records(day)):
-            if index == target:
-                return item, count
-        return None, count
+        return window[0], count
 
     @staticmethod
     def _is_valid_day(day: str) -> bool:
@@ -287,7 +292,7 @@ class AdminErrorHandler(logging.Handler):
         if not self.admin_ids:
             return
         try:
-            timestamp = datetime.fromtimestamp(record.created, timezone.utc).astimezone(TIMEZONE)
+            timestamp = datetime.fromtimestamp(record.created, UTC).astimezone(TIMEZONE)
             filename = f"error-{timestamp:%Y%m%d-%H%M%S}-{uuid4().hex[:8]}.txt"
             report = (
                 f"Time: {timestamp.isoformat(timespec='seconds')}\n"

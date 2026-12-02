@@ -1,5 +1,6 @@
 """Administrator workflow for news and promotional broadcasts."""
 
+import asyncio
 import logging
 import re
 from urllib.parse import urlsplit
@@ -8,9 +9,12 @@ from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import StateFilter
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 
-from nihao_tyan.services.broadcast import broadcast_lock, deliver_broadcast
+from nihao_tyan.config import settings
+from nihao_tyan.i18n import translate
+from nihao_tyan.services.broadcast import broadcast_lock, deliver_broadcast, track_broadcast_task
+from nihao_tyan.storage.users import broadcast_user_exists, get_broadcast_snapshot, get_broadcast_users_page
 from nihao_tyan.telegram.callbacks import Callback
 from nihao_tyan.telegram.common import authorize_callback, edit_screen, sync_user
 from nihao_tyan.telegram.keyboards.admin import (
@@ -23,9 +27,6 @@ from nihao_tyan.telegram.keyboards.admin import (
     broadcast_users_keyboard,
 )
 from nihao_tyan.telegram.states import AdminState
-from nihao_tyan.i18n import translate
-from nihao_tyan.config import settings
-from nihao_tyan.storage.users import broadcast_user_exists, get_broadcast_snapshot, get_broadcast_users_page
 
 logger = logging.getLogger(__name__)
 router = Router(name="broadcast")
@@ -352,10 +353,14 @@ async def finish_broadcast_users(callback: CallbackQuery, state: FSMContext) -> 
 
 
 @router.message(AdminState.waiting_for_broadcast_audience)
-async def remind_broadcast_audience(message: Message) -> None:
+async def remind_broadcast_audience(message: Message, state: FSMContext) -> None:
     language = await authorize_broadcast_message(message)
     if language is not None:
-        await message.answer(translate("broadcast.audience_prompt", language), reply_markup=broadcast_audience_keyboard(message.from_user.id, language))
+        prompt = await message.answer(
+            translate("broadcast.audience_prompt", language),
+            reply_markup=broadcast_audience_keyboard(message.from_user.id, language),
+        )
+        await state.update_data(screen_message_id=prompt.message_id)
 
 
 @router.message(AdminState.waiting_for_broadcast_users)
@@ -473,6 +478,43 @@ async def cancel_broadcast_draft(callback: CallbackQuery, state: FSMContext) -> 
     await callback.answer()
 
 
+async def _run_broadcast_delivery(
+    bot: Bot,
+    admin_id: int,
+    language: str,
+    kind: str,
+    text: str,
+    through_id: int,
+    count: int,
+    audience: str,
+    explicit_ids: tuple[int, ...] | None,
+    markup: InlineKeyboardMarkup | None,
+) -> None:
+    try:
+        result = await deliver_broadcast(bot, admin_id, kind, text, through_id, count, audience, explicit_ids, markup)
+        await bot.send_message(
+            admin_id,
+            translate(
+                "broadcast.finished",
+                language,
+                sent=result.sent,
+                unavailable=result.unavailable,
+                failed=result.failed,
+            ),
+        )
+    except asyncio.CancelledError:
+        logger.info("Рассылка администратора %s прервана при остановке бота", admin_id)
+        raise
+    except Exception:
+        logger.exception("Не удалось завершить рассылку администратора %s", admin_id)
+        try:
+            await bot.send_message(admin_id, translate("broadcast.failed", language))
+        except Exception:
+            logger.exception("Не удалось уведомить администратора %s об ошибке рассылки", admin_id)
+    finally:
+        broadcast_lock.release()
+
+
 @router.callback_query(lambda query: (query.data or "").startswith("broadcastsend:"))
 async def confirm_broadcast(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
     authorized = await authorize_broadcast_callback(callback)
@@ -502,6 +544,7 @@ async def confirm_broadcast(callback: CallbackQuery, state: FSMContext, bot: Bot
         await callback.answer(translate("broadcast.busy", language), show_alert=True)
         return
     await broadcast_lock.acquire()
+    task_started = False
     try:
         count, through_id, explicit_ids = await broadcast_recipients(draft)
         await state.clear()
@@ -511,22 +554,25 @@ async def confirm_broadcast(callback: CallbackQuery, state: FSMContext, bot: Bot
         await callback.answer()
         await edit_screen(callback, translate("broadcast.sending", language, count=count), broadcast_menu_keyboard(callback.from_user.id, language))
         markup = broadcast_ad_keyboard(draft["button_text"], draft["url"]) if draft["kind"] == "ad" else None
-        result = await deliver_broadcast(
-            bot, callback.from_user.id, draft["kind"], draft["text"], through_id, count,
-            draft["audience"], explicit_ids, markup,
-        )
-        await bot.send_message(
-            callback.from_user.id,
-            translate(
-                "broadcast.finished",
+        task = asyncio.create_task(
+            _run_broadcast_delivery(
+                bot,
+                callback.from_user.id,
                 language,
-                sent=result.sent,
-                unavailable=result.unavailable,
-                failed=result.failed,
-            ),
+                draft["kind"],
+                draft["text"],
+                through_id,
+                count,
+                draft["audience"],
+                explicit_ids,
+                markup,
+            )
         )
+        track_broadcast_task(task)
+        task_started = True
     except Exception:
-        logger.exception("Не удалось завершить рассылку администратора %s", callback.from_user.id)
+        logger.exception("Не удалось запустить рассылку администратора %s", callback.from_user.id)
         await bot.send_message(callback.from_user.id, translate("broadcast.failed", language))
     finally:
-        broadcast_lock.release()
+        if not task_started:
+            broadcast_lock.release()

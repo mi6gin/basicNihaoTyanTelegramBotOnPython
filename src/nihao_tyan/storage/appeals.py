@@ -2,10 +2,10 @@ from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import case, func, select, update
 
-from nihao_tyan.telegram.constants import CATEGORIES
 from nihao_tyan.storage.database import get_database_engine
 from nihao_tyan.storage.models import Appeal, AppealMessage
 from nihao_tyan.storage.tables import appeal_messages, appeals
+from nihao_tyan.telegram.constants import CATEGORIES
 
 APPEAL_COLUMNS = (
     appeals.c.id,

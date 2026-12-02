@@ -5,13 +5,14 @@ from aiogram.fsm.storage.memory import SimpleEventIsolation
 from aiogram.types import BotCommand
 from sqlalchemy import text
 
-from nihao_tyan.services.activity_log import AdminErrorHandler, MESSAGE_UPDATE_TYPES, IncomingUpdateMiddleware, JournalErrorHandler, configure_journal
-from nihao_tyan.telegram.commands import router as commands_router
-from nihao_tyan.telegram.handlers import router as handlers_router
-from nihao_tyan.i18n import translate
 from nihao_tyan.config import settings
+from nihao_tyan.i18n import translate
+from nihao_tyan.services.activity_log import MESSAGE_UPDATE_TYPES, AdminErrorHandler, IncomingUpdateMiddleware, JournalErrorHandler, configure_journal
+from nihao_tyan.services.broadcast import cancel_active_broadcasts
 from nihao_tyan.storage.database import create_database_engine, set_database_engine
 from nihao_tyan.storage.fsm import PostgreSQLStorage
+from nihao_tyan.telegram.commands import router as commands_router
+from nihao_tyan.telegram.handlers import router as handlers_router
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +56,7 @@ async def run_bot() -> None:
         logger.exception("Bot failed to start or stopped unexpectedly")
         raise
     finally:
+        await cancel_active_broadcasts()
         root_logger.removeHandler(admin_errors)
         root_logger.removeHandler(journal_errors)
         await admin_errors.shutdown()

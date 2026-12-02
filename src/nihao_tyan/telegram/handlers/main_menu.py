@@ -1,9 +1,9 @@
 from aiogram import Router
 from aiogram.types import CallbackQuery, Message
 
+from nihao_tyan.i18n import translate
 from nihao_tyan.telegram.common import authorize_callback, edit_screen
 from nihao_tyan.telegram.keyboards.main_menu import main_menu_keyboard
-from nihao_tyan.i18n import translate
 
 router = Router(name="main_menu")
 

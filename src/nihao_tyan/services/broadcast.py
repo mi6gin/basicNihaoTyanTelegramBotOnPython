@@ -13,7 +13,22 @@ from nihao_tyan.storage.users import get_broadcast_recipients
 
 logger = logging.getLogger(__name__)
 broadcast_lock = asyncio.Lock()
+active_broadcast_tasks: set[asyncio.Task[None]] = set()
 SEND_INTERVAL_SECONDS = 0.1
+
+
+def track_broadcast_task(task: asyncio.Task[None]) -> asyncio.Task[None]:
+    active_broadcast_tasks.add(task)
+    task.add_done_callback(active_broadcast_tasks.discard)
+    return task
+
+
+async def cancel_active_broadcasts() -> None:
+    tasks = tuple(active_broadcast_tasks)
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 @dataclass(frozen=True, slots=True)

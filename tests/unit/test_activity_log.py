@@ -12,9 +12,9 @@ from aiogram import Bot, Dispatcher
 from aiogram.types import Chat, Contact, Message, PhotoSize, Update, User
 
 import nihao_tyan.services.activity_log as activity_log
+from nihao_tyan.config import settings
 from nihao_tyan.services.activity_log import TIMEZONE, DailyJournal, IncomingUpdateMiddleware, record_message
 from nihao_tyan.telegram.presentation import format_journal_entry
-from nihao_tyan.config import settings
 
 
 class DailyJournalTests(unittest.TestCase):
@@ -66,10 +66,20 @@ class DailyJournalTests(unittest.TestCase):
         newest, count = self.journal.entry("2026-09-22", 0)
         self.assertEqual((newest["text"], count), ("second", 2))
         self.assertEqual(self.journal.entry("2026-09-22", 1)[0]["text"], "first")
-        self.assertIsNone(self.journal.entry("2026-09-22", 2)[0])
+        self.assertEqual(self.journal.entry("2026-09-22", 2), (None, 2))
+        self.assertEqual(self.journal.entry("2026-09-22", -1), (None, 2))
         self.assertIsNotNone(self.journal.file_path("2026-09-22"))
         with self.assertRaises(ValueError):
             self.journal.entry("../secrets", 0)
+
+    def test_write_prunes_only_when_day_changes(self) -> None:
+        with patch.object(self.journal, "prune", wraps=self.journal.prune) as prune:
+            self.journal.write("incoming_message", text="one")
+            self.journal.write("incoming_message", text="two")
+            self.assertEqual(prune.call_count, 1)
+            self.current_time += timedelta(days=1)
+            self.journal.write("incoming_message", text="next day")
+            self.assertEqual(prune.call_count, 2)
 
     def test_record_message_captures_text_and_contact(self) -> None:
         user = User(id=7, is_bot=False, first_name="Test")

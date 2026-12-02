@@ -1,11 +1,11 @@
 from aiogram import Router
 from aiogram.types import CallbackQuery
 
+from nihao_tyan.i18n import SUPPORTED_LANGUAGES, translate
+from nihao_tyan.storage.users import set_user_language
 from nihao_tyan.telegram.common import authorize_callback, edit_screen
 from nihao_tyan.telegram.keyboards.language import language_keyboard
 from nihao_tyan.telegram.keyboards.main_menu import main_menu_keyboard
-from nihao_tyan.i18n import SUPPORTED_LANGUAGES, translate
-from nihao_tyan.storage.users import set_user_language
 
 router = Router(name="language")
 
