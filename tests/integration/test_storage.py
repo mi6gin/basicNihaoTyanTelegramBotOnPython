@@ -8,6 +8,7 @@ from pathlib import Path
 from aiogram.fsm.storage.base import StorageKey
 from aiogram.types import Chat
 from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import create_async_engine
 
 import nihao_tyan.storage.appeals as appeals
@@ -15,9 +16,14 @@ import nihao_tyan.storage.chats as chats
 import nihao_tyan.storage.users as users
 from nihao_tyan.storage.database import set_database_engine
 from nihao_tyan.storage.fsm import PostgreSQLStorage
-from nihao_tyan.storage.tables import fsm_states, metadata
+from nihao_tyan.storage.tables import data_imports, fsm_states, metadata
 from nihao_tyan.telegram.constants import ATTACHMENTS_PAGE_SIZE
-from scripts.import_sqlite import import_sqlite
+from scripts.import_sqlite import (
+    APPEALS_IMPORT_NAME,
+    LEGACY_IMPORT_NAME,
+    SQLiteImportConflictError,
+    import_sqlite,
+)
 
 TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL")
 
@@ -225,6 +231,144 @@ class StorageTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(imported.text, "Legacy issue")
             self.assertTrue(await users.broadcast_user_exists(7))
             self.assertFalse(await import_sqlite(database_url=TEST_DATABASE_URL, users_db=users_db, appeals_db=appeals_db))
+
+    async def test_sqlite_import_aborts_on_appeal_id_conflict(self) -> None:
+        await self.add_user(7)
+        live_appeal_id = await appeals.create_appeal(7, "Live user message")
+        self.assertEqual(live_appeal_id, 1)
+
+        with tempfile.TemporaryDirectory() as directory:
+            users_db = Path(directory) / "users.db"
+            appeals_db = Path(directory) / "appeals.db"
+            conn = sqlite3.connect(appeals_db)
+            conn.execute(
+                "CREATE TABLE appeals ("
+                "id INTEGER PRIMARY KEY, user_id INTEGER, text TEXT, status INTEGER, answer TEXT, "
+                "created_at TEXT, answered_at TEXT, workflow_status TEXT, updated_at TEXT, closed_at TEXT, category TEXT)"
+            )
+            conn.execute(
+                "INSERT INTO appeals VALUES "
+                "(1, 8, 'Other user legacy issue', 0, NULL, '2026-01-02T00:00:00+00:00', NULL, "
+                "'new', '2026-01-02T00:00:00+00:00', NULL, 'technical')"
+            )
+            conn.execute(
+                "CREATE TABLE appeal_messages ("
+                "id INTEGER PRIMARY KEY, appeal_id INTEGER, sender_id INTEGER, sender_role TEXT, "
+                "text TEXT, created_at TEXT, content_type TEXT, file_id TEXT, file_name TEXT)"
+            )
+            conn.execute(
+                "INSERT INTO appeal_messages VALUES "
+                "(99, 1, 8, 'user', 'Private text from another user', '2026-01-02T00:01:00+00:00', 'text', NULL, NULL)"
+            )
+            conn.commit()
+            conn.close()
+
+            with self.assertRaises(SQLiteImportConflictError):
+                await import_sqlite(database_url=TEST_DATABASE_URL, users_db=users_db, appeals_db=appeals_db)
+
+        messages = await appeals.get_appeal_messages(live_appeal_id, limit=10)
+        self.assertEqual([item.text for item in messages], ["Live user message"])
+        async with self.engine.connect() as connection:
+            marker = await connection.scalar(select(data_imports.c.name).where(data_imports.c.name == APPEALS_IMPORT_NAME))
+        self.assertIsNone(marker)
+
+    async def test_sqlite_import_backfills_placeholder_profile_in_reverse_order(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            users_db = Path(directory) / "users.db"
+            appeals_db = Path(directory) / "appeals.db"
+
+            conn = sqlite3.connect(appeals_db)
+            conn.execute(
+                "CREATE TABLE appeals ("
+                "id INTEGER PRIMARY KEY, user_id INTEGER, text TEXT, status INTEGER, answer TEXT, "
+                "created_at TEXT, answered_at TEXT, workflow_status TEXT, updated_at TEXT, closed_at TEXT, category TEXT)"
+            )
+            conn.execute(
+                "INSERT INTO appeals VALUES "
+                "(1, 7, 'Reverse order issue', 0, NULL, '2026-01-02T00:00:00+00:00', NULL, "
+                "'new', '2026-01-02T00:00:00+00:00', NULL, 'technical')"
+            )
+            conn.execute(
+                "CREATE TABLE appeal_messages ("
+                "id INTEGER PRIMARY KEY, appeal_id INTEGER, sender_id INTEGER, sender_role TEXT, "
+                "text TEXT, created_at TEXT, content_type TEXT, file_id TEXT, file_name TEXT)"
+            )
+            conn.execute(
+                "INSERT INTO appeal_messages VALUES "
+                "(1, 1, 7, 'user', 'Reverse order issue', '2026-01-02T00:00:00+00:00', 'text', NULL, NULL)"
+            )
+            conn.commit()
+            conn.close()
+
+            self.assertTrue(await import_sqlite(database_url=TEST_DATABASE_URL, users_db=users_db, appeals_db=appeals_db))
+            placeholder, _ = await users.get_user_at(0)
+            self.assertEqual(placeholder[2], "Unknown")
+            self.assertTrue(await users.broadcast_user_exists(7))
+
+            conn = sqlite3.connect(users_db)
+            conn.execute(
+                "CREATE TABLE users ("
+                "telegram_id INTEGER PRIMARY KEY, username TEXT, first_name TEXT, last_name TEXT, "
+                "language TEXT, registered_at TEXT, last_seen_at TEXT)"
+            )
+            conn.execute(
+                "INSERT INTO users VALUES "
+                "(7, 'alice', 'Alice', 'Smith', 'en', '2026-01-01T00:00:00+00:00', '2026-01-03T00:00:00+00:00')"
+            )
+            conn.commit()
+            conn.close()
+
+            self.assertTrue(await import_sqlite(database_url=TEST_DATABASE_URL, users_db=users_db, appeals_db=appeals_db))
+            profile, _ = await users.get_user_at(0)
+            self.assertEqual(profile[1:5], ("alice", "Alice", "Smith", "en"))
+            self.assertTrue(await users.broadcast_user_exists(7))
+
+    async def test_sqlite_import_recovers_missing_source_with_legacy_marker(self) -> None:
+        await self.add_user(7)
+        async with self.engine.begin() as connection:
+            await connection.execute(insert(data_imports).values(name=LEGACY_IMPORT_NAME))
+
+        with tempfile.TemporaryDirectory() as directory:
+            users_db = Path(directory) / "users.db"
+            appeals_db = Path(directory) / "appeals.db"
+
+            conn = sqlite3.connect(appeals_db)
+            conn.execute(
+                "CREATE TABLE appeals ("
+                "id INTEGER PRIMARY KEY, user_id INTEGER, text TEXT, status INTEGER, answer TEXT, "
+                "created_at TEXT, answered_at TEXT, workflow_status TEXT, updated_at TEXT, closed_at TEXT, category TEXT)"
+            )
+            conn.execute(
+                "INSERT INTO appeals VALUES "
+                "(1, 7, 'Recovered appeal', 0, NULL, '2026-01-02T00:00:00+00:00', NULL, "
+                "'new', '2026-01-02T00:00:00+00:00', NULL, 'technical')"
+            )
+            conn.execute(
+                "CREATE TABLE appeal_messages ("
+                "id INTEGER PRIMARY KEY, appeal_id INTEGER, sender_id INTEGER, sender_role TEXT, "
+                "text TEXT, created_at TEXT, content_type TEXT, file_id TEXT, file_name TEXT)"
+            )
+            conn.execute(
+                "INSERT INTO appeal_messages VALUES "
+                "(1, 1, 7, 'user', 'Recovered appeal', '2026-01-02T00:00:00+00:00', 'text', NULL, NULL)"
+            )
+            conn.commit()
+            conn.close()
+
+            # Automatic run respects the legacy combined marker.
+            self.assertFalse(await import_sqlite(database_url=TEST_DATABASE_URL, users_db=users_db, appeals_db=appeals_db))
+            self.assertIsNone(await appeals.get_admin_appeal(1))
+
+            # Explicit recovery imports the missing source safely.
+            self.assertTrue(
+                await import_sqlite(database_url=TEST_DATABASE_URL, users_db=users_db, appeals_db=appeals_db, recover="appeals")
+            )
+            recovered = await appeals.get_admin_appeal(1)
+            self.assertIsNotNone(recovered)
+            self.assertEqual(recovered.text, "Recovered appeal")
+            self.assertFalse(
+                await import_sqlite(database_url=TEST_DATABASE_URL, users_db=users_db, appeals_db=appeals_db, recover="appeals")
+            )
 
     async def test_attachment_pagination_reaches_first_of_51_in_postgres(self) -> None:
         await self.add_user(7)
