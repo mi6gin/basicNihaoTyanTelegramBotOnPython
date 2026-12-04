@@ -118,7 +118,7 @@
   "broadcast.expired": "This broadcast draft is no longer available. Create a new one.",
   "broadcast.interrupted_button": "⏸ Interrupted broadcasts · {count}",
   "broadcast.interrupted_empty": "There are no interrupted broadcasts.",
-  "broadcast.interrupted_list": "Interrupted broadcasts\n\nSelect a broadcast to resume delivery to remaining recipients without duplicates:",
+  "broadcast.interrupted_list": "Interrupted broadcasts\n\nSelect a broadcast to resume delivery for recipients without a recorded result:",
   "broadcast.interrupted_item": "#{id} · {remaining} of {total} left",
   "broadcast.resuming": "Resuming broadcast #{id}. Remaining recipients: {remaining}.",
   "broadcast.not_resumable": "This broadcast is already finished or not found.",

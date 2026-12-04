@@ -118,7 +118,7 @@
   "broadcast.expired": "Черновик рассылки больше недоступен. Создайте его заново.",
   "broadcast.interrupted_button": "⏸ Прерванные рассылки · {count}",
   "broadcast.interrupted_empty": "Прерванных рассылок нет.",
-  "broadcast.interrupted_list": "Прерванные рассылки\n\nНажмите на рассылку, чтобы продолжить отправку оставшимся получателям без повторов:",
+  "broadcast.interrupted_list": "Прерванные рассылки\n\nНажмите на рассылку, чтобы продолжить отправку по адресатам, для которых ещё не сохранён результат:",
   "broadcast.interrupted_item": "№{id} · осталось {remaining} из {total}",
   "broadcast.resuming": "Продолжаю рассылку №{id}. Осталось получателей: {remaining}.",
   "broadcast.not_resumable": "Эта рассылка уже завершена или не найдена.",
