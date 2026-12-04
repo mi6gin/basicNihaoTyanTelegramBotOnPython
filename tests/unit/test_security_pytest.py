@@ -449,3 +449,81 @@ def test_close_user_appeal_checks_owner_atomically(monkeypatch):
 
     close.assert_awaited_once_with(5, user_id=101)
     callback.answer.assert_awaited_once()
+
+
+def test_attachments_pagination_reaches_first_of_51_attachments(monkeypatch):
+    all_attachments = [
+        SimpleNamespace(id=i, content_type="document", file_id=f"file-{i}", text=f"Doc {i}")
+        for i in range(1, 52)
+    ]
+
+    async def fake_get_messages(appeal_id, limit=8, *, attachments_only=False, before_id=None):
+        filtered = [item for item in all_attachments if before_id is None or item.id < before_id]
+        return filtered[-limit:]
+
+    sent_ids: list[str] = []
+
+    async def fake_send_attachments(bot, chat_id, batch):
+        sent_ids.extend(item.file_id for item in batch)
+        return len(batch), 0
+
+    bot = AsyncMock()
+    monkeypatch.setattr(support, "get_appeal", AsyncMock(return_value=SimpleNamespace(id=5)))
+    monkeypatch.setattr(support, "get_appeal_messages", fake_get_messages)
+    monkeypatch.setattr(support, "send_attachments", fake_send_attachments)
+
+    next_value: str | None = "5"
+    pages = 0
+    while next_value is not None:
+        bot.send_message.reset_mock()
+        callback = make_callback("files", chat_type="private", value=next_value)
+        run(support.send_user_attachments(callback, bot))
+        pages += 1
+        if bot.send_message.await_count:
+            markup = bot.send_message.await_args.kwargs["reply_markup"]
+            next_data = Callback.unpack(markup.inline_keyboard[0][0].callback_data)
+            assert next_data is not None and next_data.action == "files"
+            next_value = next_data.value
+        else:
+            next_value = None
+
+    assert pages == 6
+    assert len(sent_ids) == 51
+    assert len(set(sent_ids)) == 51
+    assert "file-1" in sent_ids
+    assert "file-51" in sent_ids
+
+
+def test_admin_journal_reads_run_in_thread(monkeypatch):
+    calls: list[str] = []
+
+    async def fake_to_thread(func, *args, **kwargs):
+        calls.append(getattr(func, "__name__", str(func)))
+        return func(*args, **kwargs)
+
+    fake_journal = SimpleNamespace(
+        summary=lambda day: {
+            "counts": {
+                "incoming_message": 1,
+                "appeal_created": 0,
+                "appeal_followup": 0,
+                "appeal_answered": 0,
+                "appeal_closed": 0,
+                "error": 0,
+            },
+            "categories": {"technical": 0, "suggestion": 0, "other": 0},
+            "users": 1,
+            "chats": 0,
+        },
+        file_path=lambda day: None,
+        entry=lambda day, offset: ({"time": "2026-09-22T09:00:00+05:00", "event": "incoming_message"}, 1),
+    )
+    monkeypatch.setattr(admin, "settings", SimpleNamespace(admin_ids={101}))
+    monkeypatch.setattr(admin, "get_journal", lambda: fake_journal)
+    monkeypatch.setattr(admin, "edit_screen", AsyncMock())
+    monkeypatch.setattr(admin.asyncio, "to_thread", fake_to_thread)
+
+    run(admin.show_daily_log(make_callback("adminlog", chat_type="private", value="2026-09-22")))
+    run(admin.show_journal_entry(make_callback("adminlogentry", chat_type="private", value="2026-09-22.0")))
+
+    assert len(calls) == 3

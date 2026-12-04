@@ -32,6 +32,7 @@ class Settings:
     admin_ids: frozenset[int]
     log_level: str
     drop_pending_updates: bool
+    log_message_content: bool = False
 
 
 def load_settings() -> Settings:
@@ -48,6 +49,7 @@ def load_settings() -> Settings:
         admin_ids=_read_admin_ids(os.getenv("ADMIN_IDS", "")),
         log_level=os.getenv("LOG_LEVEL", "INFO").upper(),
         drop_pending_updates=_read_bool(os.getenv("DROP_PENDING_UPDATES", "false"), "DROP_PENDING_UPDATES"),
+        log_message_content=_read_bool(os.getenv("LOG_MESSAGE_CONTENT", "false"), "LOG_MESSAGE_CONTENT"),
     )
 
 

@@ -20,12 +20,13 @@ from nihao_tyan.storage.appeals import (
     rate_closed_appeal,
 )
 from nihao_tyan.storage.users import get_user_language
-from nihao_tyan.telegram.common import authorize_callback, edit_screen, send_attachment, send_attachments, sync_user
-from nihao_tyan.telegram.constants import CATEGORIES, MAX_APPEAL_LENGTH
+from nihao_tyan.telegram.common import authorize_callback, edit_screen, parse_attachments_request, send_attachment, send_attachments, sync_user
+from nihao_tyan.telegram.constants import ATTACHMENTS_PAGE_SIZE, CATEGORIES, MAX_APPEAL_LENGTH
 from nihao_tyan.telegram.keyboards.admin import admin_notice_keyboard
 from nihao_tyan.telegram.keyboards.support import (
     appeal_keyboard,
     appeals_keyboard,
+    attachments_more_keyboard,
     cancel_keyboard,
     category_keyboard,
     created_keyboard,
@@ -193,7 +194,7 @@ async def cancel_appeal(callback: CallbackQuery, state: FSMContext, bot: Bot) ->
 async def receive_appeal(message: Message, state: FSMContext, bot: Bot) -> None:
     if message.from_user is None:
         return
-    language = await sync_user(message.from_user)
+    language = await sync_user(message.from_user, private_chat=message.chat.type == "private")
     if message.chat.type != "private":
         await state.clear()
         await message.answer(translate("error.private_chat_only", language))
@@ -277,7 +278,7 @@ async def request_followup(callback: CallbackQuery, state: FSMContext) -> None:
 async def receive_followup(message: Message, state: FSMContext, bot: Bot) -> None:
     if message.from_user is None:
         return
-    language = await sync_user(message.from_user)
+    language = await sync_user(message.from_user, private_chat=message.chat.type == "private")
     if message.chat.type != "private":
         await state.clear()
         await message.answer(translate("error.private_chat_only", language))
@@ -398,12 +399,27 @@ async def send_user_attachments(callback: CallbackQuery, bot: Bot) -> None:
     if authorized is None:
         return
     language, data = authorized
-    appeal_id = int(data.value) if data.value and data.value.isdigit() else 0
+    request = parse_attachments_request(data.value)
+    if request is None:
+        await callback.answer(translate("error.not_found", language), show_alert=True)
+        return
+    appeal_id, before_id = request
     appeal = await get_appeal(callback.from_user.id, appeal_id)
     if appeal is None:
         await callback.answer(translate("error.not_found", language), show_alert=True)
         return
-    attachments = await get_appeal_messages(appeal.id, limit=50, attachments_only=True)
-    sent, failed = await send_attachments(bot, callback.from_user.id, attachments)
+    fetched = await get_appeal_messages(appeal.id, limit=ATTACHMENTS_PAGE_SIZE + 1, attachments_only=True, before_id=before_id)
+    if not fetched:
+        await callback.answer(translate("support.attachments_none", language))
+        return
+    has_more = len(fetched) > ATTACHMENTS_PAGE_SIZE
+    batch = fetched[1:] if has_more else fetched
+    sent, failed = await send_attachments(bot, callback.from_user.id, batch)
+    if has_more:
+        await bot.send_message(
+            callback.from_user.id,
+            translate("support.attachments_more_prompt", language, number=appeal.id),
+            reply_markup=attachments_more_keyboard(callback.from_user.id, appeal.id, batch[0].id, language, action="files"),
+        )
     key = "support.attachments_partial" if failed else "support.attachments_sent"
     await callback.answer(translate(key, language, count=sent, failed=failed))

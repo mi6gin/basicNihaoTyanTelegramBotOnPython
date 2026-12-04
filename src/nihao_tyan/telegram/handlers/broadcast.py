@@ -52,7 +52,7 @@ async def authorize_broadcast_callback(callback: CallbackQuery) -> tuple[str, Ca
 async def authorize_broadcast_message(message: Message) -> str | None:
     if message.from_user is None:
         return None
-    language = await sync_user(message.from_user)
+    language = await sync_user(message.from_user, private_chat=message.chat.type == "private")
     if message.chat.type != "private":
         await message.answer(translate("error.private_chat_only", language))
         return None

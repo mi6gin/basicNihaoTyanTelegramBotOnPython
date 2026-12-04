@@ -221,7 +221,13 @@ async def count_open_appeals_by_category() -> dict[str, int]:
     return counts
 
 
-async def get_appeal_messages(appeal_id: int, limit: int = 8, *, attachments_only: bool = False) -> list[AppealMessage]:
+async def get_appeal_messages(
+    appeal_id: int,
+    limit: int = 8,
+    *,
+    attachments_only: bool = False,
+    before_id: int | None = None,
+) -> list[AppealMessage]:
     columns = (
         appeal_messages.c.id,
         appeal_messages.c.appeal_id,
@@ -236,6 +242,8 @@ async def get_appeal_messages(appeal_id: int, limit: int = 8, *, attachments_onl
     query = select(*columns).where(appeal_messages.c.appeal_id == appeal_id)
     if attachments_only:
         query = query.where(appeal_messages.c.file_id.is_not(None))
+    if before_id is not None:
+        query = query.where(appeal_messages.c.id < before_id)
     async with get_database_engine().connect() as connection:
         rows = (await connection.execute(query.order_by(appeal_messages.c.id.desc()).limit(max(limit, 1)))).all()
     return [AppealMessage(*row[:5], _timestamp(row[5]) or "", *row[6:]) for row in reversed(rows)]

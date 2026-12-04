@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from aiogram import Bot, Dispatcher
-from aiogram.types import Chat, Contact, Message, PhotoSize, Update, User
+from aiogram.types import Chat, Contact, Location, Message, PhotoSize, Update, User
 
 import nihao_tyan.services.activity_log as activity_log
 from nihao_tyan.config import settings
@@ -81,7 +81,7 @@ class DailyJournalTests(unittest.TestCase):
             self.journal.write("incoming_message", text="next day")
             self.assertEqual(prune.call_count, 2)
 
-    def test_record_message_captures_text_and_contact(self) -> None:
+    def test_record_message_omits_content_by_default_and_captures_when_enabled(self) -> None:
         user = User(id=7, is_bot=False, first_name="Test")
         chat = Chat(id=7, type="private")
         message = Message(message_id=1, date=self.current_time, chat=chat, from_user=user, text="Hello")
@@ -100,21 +100,44 @@ class DailyJournalTests(unittest.TestCase):
             photo=[PhotoSize(file_id="private-file-id", file_unique_id="unique", width=100, height=100, file_size=500)],
             caption="Screenshot",
         )
-        with patch.object(activity_log, "_active_journal", self.journal):
+        location = Message(
+            message_id=4,
+            date=self.current_time,
+            chat=chat,
+            from_user=user,
+            location=Location(latitude=43.2389, longitude=76.8897),
+        )
+        minimal_settings = SimpleNamespace(bot_token=settings.bot_token, admin_ids=settings.admin_ids, log_message_content=False)
+        with patch.object(activity_log, "_active_journal", self.journal), patch.object(activity_log, "settings", minimal_settings):
             record_message(message)
             record_message(contact)
             record_message(photo)
+            record_message(location)
         lines = [json.loads(line) for line in (self.directory / "2026-09-22.jsonl").read_text(encoding="utf-8").splitlines()]
-        self.assertEqual([item["message_id"] for item in lines], [1, 2, 3])
-        self.assertEqual(lines[0]["text"], "Hello")
+        self.assertEqual([item["message_id"] for item in lines], [1, 2, 3, 4])
+        self.assertNotIn("text", lines[0])
         self.assertEqual(lines[0]["first_name"], "Test")
         self.assertEqual(lines[0]["chat_type"], "private")
         self.assertEqual(lines[0]["content_type"], "text")
         self.assertEqual(lines[0]["sent_at"], self.current_time.isoformat())
-        self.assertEqual(lines[1]["contact"]["phone_number"], "123")
-        self.assertEqual(lines[2]["caption"], "Screenshot")
+        self.assertNotIn("contact", lines[1])
+        self.assertNotIn("caption", lines[2])
         self.assertEqual(lines[2]["attachment"]["type"], "photo")
+        self.assertNotIn("location", lines[3])
         self.assertNotIn("private-file-id", (self.directory / "2026-09-22.jsonl").read_text(encoding="utf-8"))
+
+        verbose_settings = SimpleNamespace(bot_token=settings.bot_token, admin_ids=settings.admin_ids, log_message_content=True)
+        with patch.object(activity_log, "_active_journal", self.journal), patch.object(activity_log, "settings", verbose_settings):
+            record_message(message)
+            record_message(contact)
+            record_message(photo)
+            record_message(location)
+        all_lines = [json.loads(line) for line in (self.directory / "2026-09-22.jsonl").read_text(encoding="utf-8").splitlines()]
+        verbose = all_lines[4:]
+        self.assertEqual(verbose[0]["text"], "Hello")
+        self.assertEqual(verbose[1]["contact"]["phone_number"], "123")
+        self.assertEqual(verbose[2]["caption"], "Screenshot")
+        self.assertEqual(verbose[3]["location"]["latitude"], 43.2389)
 
     def test_entry_is_readable_for_admin(self) -> None:
         text = format_journal_entry(
@@ -177,7 +200,29 @@ class IncomingUpdateMiddlewareTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(activity_log, "record_message"), patch.object(activity_log, "save_user") as save_user:
             await IncomingUpdateMiddleware()(handler, event, {})
-        save_user.assert_called_once_with(7, "tester", "Test", None, "en")
+        save_user.assert_called_once_with(7, "tester", "Test", None, "en", private_chat=True)
+
+    async def test_group_sender_is_saved_without_private_chat_flag(self) -> None:
+        sender = User(id=8, is_bot=False, first_name="GroupUser", username="groupuser", language_code="ru")
+        message = Message(
+            message_id=4,
+            date=datetime(2026, 9, 22, tzinfo=TIMEZONE),
+            chat=Chat(id=-1001, type="supergroup", title="Team"),
+            from_user=sender,
+            text="Hi group",
+        )
+        event = Update(update_id=13, message=message)
+
+        async def handler(update: object, data: dict) -> None:
+            return None
+
+        with (
+            patch.object(activity_log, "record_message"),
+            patch.object(activity_log, "save_user") as save_user,
+            patch.object(activity_log, "save_chat"),
+        ):
+            await IncomingUpdateMiddleware()(handler, event, {})
+        save_user.assert_called_once_with(8, "groupuser", "GroupUser", None, "ru", private_chat=False)
 
     async def test_group_membership_is_recorded(self) -> None:
         membership = SimpleNamespace(

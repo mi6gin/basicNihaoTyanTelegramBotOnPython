@@ -1,6 +1,9 @@
 import asyncio
 import os
+import sqlite3
+import tempfile
 import unittest
+from pathlib import Path
 
 from aiogram.fsm.storage.base import StorageKey
 from aiogram.types import Chat
@@ -13,6 +16,8 @@ import nihao_tyan.storage.users as users
 from nihao_tyan.storage.database import set_database_engine
 from nihao_tyan.storage.fsm import PostgreSQLStorage
 from nihao_tyan.storage.tables import fsm_states, metadata
+from nihao_tyan.telegram.constants import ATTACHMENTS_PAGE_SIZE
+from scripts.import_sqlite import import_sqlite
 
 TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL")
 
@@ -56,13 +61,22 @@ class StorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await chats.get_chat_at(0))[0][4], "left")
 
     async def test_broadcast_username_search_is_case_insensitive_and_literal(self) -> None:
-        await users.save_user(7, "Mi6_Gin", "One", None, "ru")
-        await users.save_user(8, "mi6xgin", "Two", None, "ru")
-        await users.save_user(9, None, "Three", None, "ru")
+        await users.save_user(7, "Mi6_Gin", "One", None, "ru", private_chat=True)
+        await users.save_user(8, "mi6xgin", "Two", None, "ru", private_chat=True)
+        await users.save_user(9, None, "Three", None, "ru", private_chat=True)
+        await users.save_user(10, "Mi6_GroupOnly", "Four", None, "ru", private_chat=False)
+        # Subsequent group activity must not revoke private_chat eligibility.
+        await users.save_user(7, "Mi6_Gin", "One", None, "ru", private_chat=False)
+
         matches, count = await users.get_broadcast_users_page(0, username_query="MI6_")
         self.assertEqual((count, [item[0] for item in matches]), (1, [7]))
         all_users, count = await users.get_broadcast_users_page(0)
         self.assertEqual((count, len(all_users)), (3, 3))
+        total, through_id = await users.get_broadcast_snapshot()
+        self.assertEqual((total, through_id), (3, 9))
+        self.assertEqual(await users.get_broadcast_recipients(0, 100), [7, 8, 9])
+        self.assertTrue(await users.broadcast_user_exists(7))
+        self.assertFalse(await users.broadcast_user_exists(10))
 
     async def test_only_owner_can_rate_closed_appeal_once(self) -> None:
         await self.add_user(7)
@@ -160,3 +174,81 @@ class StorageTests(unittest.IsolatedAsyncioTestCase):
         closed = await appeals.close_appeal(appeal_id, user_id=7)
         self.assertIsNotNone(closed)
         self.assertEqual(closed.workflow_status, "closed")
+
+    async def test_sqlite_import_handles_sequential_files(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            users_db = Path(directory) / "users.db"
+            appeals_db = Path(directory) / "appeals.db"
+
+            conn = sqlite3.connect(users_db)
+            conn.execute(
+                "CREATE TABLE users ("
+                "telegram_id INTEGER PRIMARY KEY, username TEXT, first_name TEXT, last_name TEXT, "
+                "language TEXT, registered_at TEXT, last_seen_at TEXT)"
+            )
+            conn.execute(
+                "INSERT INTO users VALUES "
+                "(7, 'alice', 'Alice', NULL, 'ru', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')"
+            )
+            conn.commit()
+            conn.close()
+
+            self.assertTrue(await import_sqlite(database_url=TEST_DATABASE_URL, users_db=users_db, appeals_db=appeals_db))
+            self.assertIsNotNone((await users.get_user_at(0))[0])
+
+            conn = sqlite3.connect(appeals_db)
+            conn.execute(
+                "CREATE TABLE appeals ("
+                "id INTEGER PRIMARY KEY, user_id INTEGER, text TEXT, status INTEGER, answer TEXT, "
+                "created_at TEXT, answered_at TEXT, workflow_status TEXT, updated_at TEXT, closed_at TEXT, category TEXT)"
+            )
+            conn.execute(
+                "INSERT INTO appeals VALUES "
+                "(1, 7, 'Legacy issue', 0, NULL, '2026-01-02T00:00:00+00:00', NULL, "
+                "'new', '2026-01-02T00:00:00+00:00', NULL, 'technical')"
+            )
+            conn.execute(
+                "CREATE TABLE appeal_messages ("
+                "id INTEGER PRIMARY KEY, appeal_id INTEGER, sender_id INTEGER, sender_role TEXT, "
+                "text TEXT, created_at TEXT, content_type TEXT, file_id TEXT, file_name TEXT)"
+            )
+            conn.execute(
+                "INSERT INTO appeal_messages VALUES "
+                "(1, 1, 7, 'user', 'Legacy issue', '2026-01-02T00:00:00+00:00', 'text', NULL, NULL)"
+            )
+            conn.commit()
+            conn.close()
+
+            self.assertTrue(await import_sqlite(database_url=TEST_DATABASE_URL, users_db=users_db, appeals_db=appeals_db))
+            imported = await appeals.get_admin_appeal(1)
+            self.assertIsNotNone(imported)
+            self.assertEqual(imported.text, "Legacy issue")
+            self.assertTrue(await users.broadcast_user_exists(7))
+            self.assertFalse(await import_sqlite(database_url=TEST_DATABASE_URL, users_db=users_db, appeals_db=appeals_db))
+
+    async def test_attachment_pagination_reaches_first_of_51_in_postgres(self) -> None:
+        await self.add_user(7)
+        appeal_id = await appeals.create_appeal(7, "Doc 1", "document", "file-1", "doc1.txt")
+        for index in range(2, 52):
+            await appeals.add_user_message(7, appeal_id, f"Doc {index}", "document", f"file-{index}", f"doc{index}.txt")
+
+        seen_files: list[str] = []
+        before_id: int | None = None
+        while True:
+            fetched = await appeals.get_appeal_messages(
+                appeal_id,
+                limit=ATTACHMENTS_PAGE_SIZE + 1,
+                attachments_only=True,
+                before_id=before_id,
+            )
+            has_more = len(fetched) > ATTACHMENTS_PAGE_SIZE
+            batch = fetched[1:] if has_more else fetched
+            seen_files.extend(item.file_id for item in batch if item.file_id)
+            if not has_more:
+                break
+            before_id = batch[0].id
+
+        self.assertEqual(len(seen_files), 51)
+        self.assertEqual(len(set(seen_files)), 51)
+        self.assertIn("file-1", seen_files)
+        self.assertIn("file-51", seen_files)

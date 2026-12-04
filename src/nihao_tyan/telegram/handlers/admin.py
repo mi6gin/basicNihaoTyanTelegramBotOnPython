@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from datetime import datetime, timedelta
 
@@ -22,8 +23,8 @@ from nihao_tyan.storage.chats import count_active_chats, get_chat_at
 from nihao_tyan.storage.models import Appeal
 from nihao_tyan.storage.users import get_user_at, get_user_language
 from nihao_tyan.telegram.callbacks import Callback
-from nihao_tyan.telegram.common import authorize_callback, edit_screen, send_attachments, sync_user
-from nihao_tyan.telegram.constants import CATEGORIES, MAX_ANSWER_LENGTH, QUICK_REPLY_KEYS
+from nihao_tyan.telegram.common import authorize_callback, edit_screen, parse_attachments_request, send_attachments, sync_user
+from nihao_tyan.telegram.constants import ATTACHMENTS_PAGE_SIZE, CATEGORIES, MAX_ANSWER_LENGTH, QUICK_REPLY_KEYS
 from nihao_tyan.telegram.keyboards.admin import (
     admin_appeal_keyboard,
     admin_appeals_keyboard,
@@ -38,7 +39,7 @@ from nihao_tyan.telegram.keyboards.admin import (
     admin_quick_preview_keyboard,
     admin_reply_templates_keyboard,
 )
-from nihao_tyan.telegram.keyboards.support import created_keyboard, rating_keyboard
+from nihao_tyan.telegram.keyboards.support import attachments_more_keyboard, created_keyboard, rating_keyboard
 from nihao_tyan.telegram.presentation import appeal_category, appeal_status, format_dialog, format_journal_entry
 from nihao_tyan.telegram.states import AdminState
 
@@ -147,12 +148,13 @@ async def list_daily_logs(callback: CallbackQuery) -> None:
         await callback.answer(translate("admin.logs_unavailable", language), show_alert=True)
         return
     today = datetime.now(TIMEZONE).date()
-    days = list(dict.fromkeys([today.isoformat(), (today - timedelta(days=1)).isoformat(), *journal.dates()]))
+    saved_dates = await asyncio.to_thread(journal.dates)
+    days = list(dict.fromkeys([today.isoformat(), (today - timedelta(days=1)).isoformat(), *saved_dates]))
     requested_offset = int(data.value) if data.value and data.value.isdigit() else 0
     offset = min(requested_offset, max(0, ((len(days) - 1) // 7) * 7))
     await edit_screen(
         callback,
-        translate("admin.logs_list", language, count=len(journal.dates())),
+        translate("admin.logs_list", language, count=len(saved_dates)),
         admin_logs_keyboard(callback.from_user.id, language, days, offset),
     )
     await callback.answer()
@@ -169,7 +171,8 @@ async def show_daily_log(callback: CallbackQuery) -> None:
         await callback.answer(translate("admin.logs_unavailable", language), show_alert=True)
         return
     try:
-        summary = journal.summary(data.value)
+        summary = await asyncio.to_thread(journal.summary, data.value)
+        has_file = (await asyncio.to_thread(journal.file_path, data.value)) is not None
     except ValueError:
         await callback.answer(translate("error.not_found", language), show_alert=True)
         return
@@ -192,7 +195,7 @@ async def show_daily_log(callback: CallbackQuery) -> None:
             errors=counts["error"],
             categories=category_lines,
         ),
-        admin_log_summary_keyboard(callback.from_user.id, language, data.value, journal.file_path(data.value) is not None),
+        admin_log_summary_keyboard(callback.from_user.id, language, data.value, has_file),
     )
     await callback.answer()
 
@@ -213,7 +216,7 @@ async def show_journal_entry(callback: CallbackQuery) -> None:
         return
     offset = int(raw_offset)
     try:
-        item, count = journal.entry(day, offset)
+        item, count = await asyncio.to_thread(journal.entry, day, offset)
     except ValueError:
         item, count = None, 0
     if item is None:
@@ -238,13 +241,14 @@ async def send_daily_log_file(callback: CallbackQuery, bot: Bot) -> None:
         await callback.answer(translate("admin.logs_unavailable", language), show_alert=True)
         return
     try:
-        path = journal.file_path(data.value)
+        path = await asyncio.to_thread(journal.file_path, data.value)
     except ValueError:
         path = None
     if path is None:
         await callback.answer(translate("error.not_found", language), show_alert=True)
         return
-    if path.stat().st_size > 45 * 1024 * 1024:
+    file_size = await asyncio.to_thread(lambda: path.stat().st_size)
+    if file_size > 45 * 1024 * 1024:
         await callback.answer(translate("admin.log_too_large", language), show_alert=True)
         return
     await callback.answer()
@@ -545,7 +549,7 @@ async def cancel_admin_answer(callback: CallbackQuery, state: FSMContext) -> Non
 async def receive_admin_answer(message: Message, state: FSMContext, bot: Bot) -> None:
     if message.from_user is None or message.text is None:
         return
-    language = await sync_user(message.from_user)
+    language = await sync_user(message.from_user, private_chat=message.chat.type == "private")
     if message.chat.type != "private":
         await state.clear()
         await message.answer(translate("error.private_chat_only", language))
@@ -590,7 +594,7 @@ async def receive_admin_answer(message: Message, state: FSMContext, bot: Bot) ->
 @router.message(AdminState.waiting_for_answer)
 async def reject_admin_attachment(message: Message) -> None:
     if message.from_user is not None:
-        language = await sync_user(message.from_user)
+        language = await sync_user(message.from_user, private_chat=message.chat.type == "private")
         key = "admin.text_only" if message.chat.type == "private" else "error.private_chat_only"
         await message.answer(translate(key, language))
 
@@ -636,12 +640,27 @@ async def send_admin_attachments(callback: CallbackQuery, bot: Bot) -> None:
     if authorized is None:
         return
     language, data = authorized
-    appeal_id = int(data.value) if data.value and data.value.isdigit() else 0
+    request = parse_attachments_request(data.value)
+    if request is None:
+        await callback.answer(translate("error.not_found", language), show_alert=True)
+        return
+    appeal_id, before_id = request
     appeal = await get_admin_appeal(appeal_id)
     if appeal is None:
         await callback.answer(translate("error.not_found", language), show_alert=True)
         return
-    attachments = await get_appeal_messages(appeal.id, limit=50, attachments_only=True)
-    sent, failed = await send_attachments(bot, callback.from_user.id, attachments)
+    fetched = await get_appeal_messages(appeal.id, limit=ATTACHMENTS_PAGE_SIZE + 1, attachments_only=True, before_id=before_id)
+    if not fetched:
+        await callback.answer(translate("support.attachments_none", language))
+        return
+    has_more = len(fetched) > ATTACHMENTS_PAGE_SIZE
+    batch = fetched[1:] if has_more else fetched
+    sent, failed = await send_attachments(bot, callback.from_user.id, batch)
+    if has_more:
+        await bot.send_message(
+            callback.from_user.id,
+            translate("support.attachments_more_prompt", language, number=appeal.id),
+            reply_markup=attachments_more_keyboard(callback.from_user.id, appeal.id, batch[0].id, language, action="adminfiles"),
+        )
     key = "support.attachments_partial" if failed else "support.attachments_sent"
     await callback.answer(translate(key, language, count=sent, failed=failed))

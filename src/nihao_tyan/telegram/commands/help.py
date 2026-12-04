@@ -12,5 +12,5 @@ router = Router(name="help_command")
 async def help_command(message: Message) -> None:
     if message.from_user is None:
         return
-    language = await sync_user(message.from_user)
+    language = await sync_user(message.from_user, private_chat=message.chat.type == "private")
     await message.answer(translate("help.text", language))

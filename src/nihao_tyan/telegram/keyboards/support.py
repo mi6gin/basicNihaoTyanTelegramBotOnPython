@@ -82,6 +82,19 @@ def created_keyboard(user_id: int, language: str) -> InlineKeyboardMarkup:
     )
 
 
+def attachments_more_keyboard(user_id: int, appeal_id: int, before_id: int, language: str, *, action: str = "files") -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=translate("support.attachments_more", language),
+                    callback_data=Callback(action, user_id, f"{appeal_id}.{before_id}").pack(),
+                )
+            ]
+        ]
+    )
+
+
 def rating_keyboard(user_id: int, appeal_id: int, language: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[

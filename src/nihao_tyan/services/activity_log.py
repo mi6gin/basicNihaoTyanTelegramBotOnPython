@@ -186,14 +186,17 @@ def record_message(message: Message, update_type: str = "message", update_id: in
     if attachment is None and message.photo:
         attachment = {"type": "photo", "file_size": message.photo[-1].file_size}
     content: dict[str, Any] = {}
-    if message.contact:
-        content["contact"] = {"phone_number": message.contact.phone_number, "first_name": message.contact.first_name}
-    if message.location:
-        content["location"] = {"latitude": message.location.latitude, "longitude": message.location.longitude}
-    if message.poll:
-        content["poll"] = {"question": message.poll.question, "options": [option.text for option in message.poll.options]}
-    if message.dice:
-        content["dice"] = {"emoji": message.dice.emoji, "value": message.dice.value}
+    if settings.log_message_content:
+        content["text"] = message.text
+        content["caption"] = message.caption
+        if message.contact:
+            content["contact"] = {"phone_number": message.contact.phone_number, "first_name": message.contact.first_name}
+        if message.location:
+            content["location"] = {"latitude": message.location.latitude, "longitude": message.location.longitude}
+        if message.poll:
+            content["poll"] = {"question": message.poll.question, "options": [option.text for option in message.poll.options]}
+        if message.dice:
+            content["dice"] = {"emoji": message.dice.emoji, "value": message.dice.value}
     record_event(
         "incoming_message",
         update_id=update_id,
@@ -212,8 +215,6 @@ def record_message(message: Message, update_type: str = "message", update_id: in
         sent_at=message.date.isoformat(),
         edited_at=message.edit_date.isoformat() if message.edit_date else None,
         content_type=message.content_type.value,
-        text=message.text,
-        caption=message.caption,
         attachment=attachment,
         **content,
     )
@@ -234,6 +235,7 @@ class IncomingUpdateMiddleware(BaseMiddleware):
                             sender.first_name,
                             sender.last_name,
                             telegram_language(sender.language_code),
+                            private_chat=message.chat.type == "private",
                         )
                     except SQLAlchemyError:
                         logger.exception("Could not save user %s", message.from_user.id)

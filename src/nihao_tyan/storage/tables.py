@@ -11,6 +11,7 @@ users = Table(
     Column("first_name", Text, nullable=False),
     Column("last_name", Text),
     Column("language", String(2), nullable=False),
+    Column("has_private_chat", Boolean, nullable=False, server_default="false"),
     Column("registered_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     Column("last_seen_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     CheckConstraint("language IN ('ru', 'en')", name="users_language_check"),
