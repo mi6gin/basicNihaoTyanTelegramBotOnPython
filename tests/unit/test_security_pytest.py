@@ -600,7 +600,7 @@ def test_appeal_view_paginates_earlier_dialog_history(monkeypatch):
     monkeypatch.setattr(support, "get_appeal_messages", fake_get_messages)
     monkeypatch.setattr(support, "edit_screen", edit)
 
-    run(support.view_appeal(make_callback("appeal", chat_type="private", value="5")))
+    run(support.view_appeal(make_callback("appeal", chat_type="private", value="5"), AsyncMock()))
     first_screen = edit.await_args.args[1]
     first_markup = edit.await_args.args[2]
     assert "Message 10" in first_screen
@@ -608,10 +608,97 @@ def test_appeal_view_paginates_earlier_dialog_history(monkeypatch):
     earlier_button = first_markup.inline_keyboard[0][0]
     assert earlier_button.callback_data == "appeal:101:5.3"
 
-    run(support.view_appeal(make_callback("appeal", chat_type="private", value="5.3")))
+    run(support.view_appeal(make_callback("appeal", chat_type="private", value="5.3"), AsyncMock()))
     older_screen = edit.await_args.args[1]
     older_markup = edit.await_args.args[2]
     assert "Message 1" in older_screen
     assert "Message 2" in older_screen
     latest_button = older_markup.inline_keyboard[0][0]
     assert latest_button.callback_data == "appeal:101:5"
+
+
+def test_broadcast_starts_even_if_ui_refresh_fails(monkeypatch):
+    from nihao_tyan.services import broadcast as delivery
+
+    async def scenario():
+        deliver = AsyncMock(return_value=delivery.BroadcastResult(sent=1, unavailable=0, failed=0))
+        set_status = AsyncMock()
+        callback = make_callback("broadcastsend", chat_type="private", message_id=25)
+        state = AsyncMock()
+        state.get_state.return_value = AdminState.waiting_for_broadcast_confirmation.state
+        state.get_data.return_value = {
+            "confirm_message_id": 25,
+            "kind": "news",
+            "audience": "selected",
+            "selected_ids": [1],
+            "text": "Hello",
+        }
+        bot = AsyncMock()
+        monkeypatch.setattr(broadcast, "settings", SimpleNamespace(admin_ids={101}))
+        monkeypatch.setattr(broadcast, "create_broadcast", AsyncMock(return_value=81))
+        monkeypatch.setattr(broadcast, "set_broadcast_status", set_status)
+        monkeypatch.setattr(broadcast, "deliver_broadcast", deliver)
+        monkeypatch.setattr(broadcast, "edit_screen", AsyncMock(side_effect=RuntimeError("Telegram timeout")))
+
+        await broadcast.confirm_broadcast(callback, state, bot)
+        await asyncio.gather(*tuple(delivery.active_broadcast_tasks))
+
+        deliver.assert_awaited_once()
+        set_status.assert_awaited_once_with(81, "completed")
+        assert not delivery.broadcast_lock.locked()
+
+    run(scenario())
+
+
+def test_completed_broadcast_stays_completed_when_summary_notification_fails(monkeypatch):
+    from nihao_tyan.services import broadcast as delivery
+
+    async def scenario():
+        set_status = AsyncMock()
+        bot = AsyncMock()
+        bot.send_message.side_effect = RuntimeError("Admin chat unavailable")
+        monkeypatch.setattr(
+            broadcast,
+            "deliver_broadcast",
+            AsyncMock(return_value=delivery.BroadcastResult(sent=3, unavailable=0, failed=0)),
+        )
+        monkeypatch.setattr(broadcast, "set_broadcast_status", set_status)
+
+        await broadcast._run_broadcast_delivery(bot, 101, "ru", "news", "Hi", 0, 3, "selected", (1, 2, 3), None, broadcast_id=77)
+
+        set_status.assert_awaited_once_with(77, "completed")
+
+    run(scenario())
+
+
+def test_navigating_to_another_appeal_clears_pending_followup_state(monkeypatch):
+    from aiogram.fsm.context import FSMContext
+    from aiogram.fsm.storage.base import StorageKey
+    from aiogram.fsm.storage.memory import MemoryStorage
+
+    async def scenario():
+        storage = MemoryStorage()
+        state = FSMContext(storage=storage, key=StorageKey(bot_id=1, chat_id=101, user_id=101))
+        appeal_one = Appeal(1, 101, "First", 0, None, "2026-10-01T10:00:00+00:00", None, "in_progress", None, None, "technical")
+        appeal_two = Appeal(2, 101, "Second", 0, None, "2026-10-01T11:00:00+00:00", None, "in_progress", None, None, "technical")
+
+        monkeypatch.setattr(support, "edit_screen", AsyncMock(return_value=15))
+        monkeypatch.setattr(support, "get_appeal", AsyncMock(side_effect=[appeal_one, appeal_two]))
+        monkeypatch.setattr(support, "get_appeal_at", AsyncMock(return_value=(appeal_two, 2)))
+        monkeypatch.setattr(support, "get_appeal_offset", AsyncMock(return_value=0))
+        monkeypatch.setattr(support, "get_appeal_messages", AsyncMock(return_value=[]))
+
+        await support.request_followup(make_callback("addmsg", chat_type="private", message_id=15, value="1"), state)
+        assert await state.get_state() == SupportState.waiting_for_followup.state
+        assert (await state.get_data())["appeal_id"] == 1
+
+        # User navigates back to list and opens appeal #2 from an earlier message.
+        await support.list_appeals(make_callback("appeals", chat_type="private", message_id=10, value="0"), state)
+        assert await state.get_state() is None
+        assert await state.get_data() == {}
+
+        await support.view_appeal(make_callback("appeal", chat_type="private", message_id=10, value="2"), state)
+        assert await state.get_state() is None
+        assert await state.get_data() == {}
+
+    run(scenario())

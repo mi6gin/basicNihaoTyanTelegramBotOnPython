@@ -52,21 +52,23 @@ def message_content(message: Message, language: str) -> tuple[str, str, str | No
 
 
 @router.callback_query(lambda query: (query.data or "").startswith("support:"))
-async def open_support(callback: CallbackQuery) -> None:
+async def open_support(callback: CallbackQuery, state: FSMContext) -> None:
     authorized = await authorize_callback(callback)
     if authorized is None:
         return
     language, _ = authorized
+    await state.clear()
     await edit_screen(callback, translate("support.menu", language), support_keyboard(callback.from_user.id, language))
     await callback.answer()
 
 
 @router.callback_query(lambda query: (query.data or "").startswith("appeals:"))
-async def list_appeals(callback: CallbackQuery) -> None:
+async def list_appeals(callback: CallbackQuery, state: FSMContext) -> None:
     authorized = await authorize_callback(callback)
     if authorized is None:
         return
     language, data = authorized
+    await state.clear()
     offset = int(data.value) if data.value and data.value.isdigit() else 0
     appeal, count = await get_appeal_at(callback.from_user.id, offset)
     if appeal is None:
@@ -90,11 +92,12 @@ async def list_appeals(callback: CallbackQuery) -> None:
 
 
 @router.callback_query(lambda query: (query.data or "").startswith("appeal:"))
-async def view_appeal(callback: CallbackQuery) -> None:
+async def view_appeal(callback: CallbackQuery, state: FSMContext) -> None:
     authorized = await authorize_callback(callback)
     if authorized is None:
         return
     language, data = authorized
+    await state.clear()
     request = parse_attachments_request(data.value)
     if request is None:
         await callback.answer(translate("error.not_found", language), show_alert=True)
