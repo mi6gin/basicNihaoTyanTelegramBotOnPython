@@ -20,8 +20,9 @@ def appeal_category(category: str, language: str) -> str:
     return translate(f"category.{safe_category}", language)
 
 
-def format_dialog(messages: list[AppealMessage], language: str, max_length: int = 2800) -> str:
-    parts = []
+def format_dialog_page(messages: list[AppealMessage], language: str, max_length: int = 2800) -> tuple[str, int | None, bool]:
+    parts: list[str] = []
+    shown_ids: list[int] = []
     for message in reversed(messages[-8:]):
         role = translate(f"dialog.{message.sender_role}", language)
         attachment = ""
@@ -35,13 +36,20 @@ def format_dialog(messages: list[AppealMessage], language: str, max_length: int 
         candidate = prefix + "\n\n".join([part, *reversed(parts)])
         if len(candidate) > max_length:
             if not parts:
-                return candidate[:max_length - 1] + "…"
+                return candidate[:max_length - 1] + "…", message.id, len(messages) > 1
             break
         parts.append(part)
+        shown_ids.append(message.id)
     dialog = "\n\n".join(reversed(parts))
-    if len(parts) < len(messages):
-        return translate("dialog.recent", language, count=len(parts)) + "\n\n" + dialog
-    return dialog
+    has_older = len(parts) < len(messages)
+    oldest_shown_id = shown_ids[-1] if shown_ids else None
+    if has_older:
+        return translate("dialog.recent", language, count=len(parts)) + "\n\n" + dialog, oldest_shown_id, True
+    return dialog, oldest_shown_id, False
+
+
+def format_dialog(messages: list[AppealMessage], language: str, max_length: int = 2800) -> str:
+    return format_dialog_page(messages, language, max_length)[0]
 
 
 def format_journal_entry(item: dict[str, Any], language: str, position: int, count: int) -> str:

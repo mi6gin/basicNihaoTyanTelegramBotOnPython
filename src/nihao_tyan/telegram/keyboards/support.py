@@ -52,8 +52,28 @@ def appeal_keyboard(
     appeal_id: int,
     is_closed: bool,
     has_attachments: bool = False,
+    *,
+    older_before_id: int | None = None,
+    viewing_history: bool = False,
 ) -> InlineKeyboardMarkup:
     buttons = []
+    history_row = []
+    if older_before_id is not None:
+        history_row.append(
+            InlineKeyboardButton(
+                text=translate("support.earlier_messages", language),
+                callback_data=Callback("appeal", user_id, f"{appeal_id}.{older_before_id}").pack(),
+            )
+        )
+    if viewing_history:
+        history_row.append(
+            InlineKeyboardButton(
+                text=translate("support.latest_messages", language),
+                callback_data=Callback("appeal", user_id, str(appeal_id)).pack(),
+            )
+        )
+    if history_row:
+        buttons.append(history_row)
     if has_attachments:
         buttons.append([InlineKeyboardButton(text=translate("support.attachments", language), callback_data=Callback("files", user_id, str(appeal_id)).pack())])
     if not is_closed:

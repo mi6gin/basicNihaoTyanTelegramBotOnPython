@@ -13,7 +13,8 @@ from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 
 from nihao_tyan.config import settings
 from nihao_tyan.i18n import translate
-from nihao_tyan.services.broadcast import broadcast_lock, deliver_broadcast, track_broadcast_task
+from nihao_tyan.services.broadcast import broadcast_lock, collect_recipient_ids, deliver_broadcast, track_broadcast_task
+from nihao_tyan.storage.broadcasts import create_broadcast, get_broadcast, get_interrupted_broadcasts, set_broadcast_status
 from nihao_tyan.storage.users import broadcast_user_exists, get_broadcast_snapshot, get_broadcast_users_page
 from nihao_tyan.telegram.callbacks import Callback
 from nihao_tyan.telegram.common import authorize_callback, edit_screen, sync_user
@@ -22,6 +23,7 @@ from nihao_tyan.telegram.keyboards.admin import (
     broadcast_audience_keyboard,
     broadcast_cancel_keyboard,
     broadcast_confirm_keyboard,
+    broadcast_interrupted_keyboard,
     broadcast_menu_keyboard,
     broadcast_search_keyboard,
     broadcast_users_keyboard,
@@ -164,10 +166,36 @@ async def open_broadcast_menu(callback: CallbackQuery, state: FSMContext) -> Non
     language, _ = authorized
     await state.clear()
     count, _ = await get_broadcast_snapshot()
+    interrupted = await get_interrupted_broadcasts()
     await edit_screen(
         callback,
         translate("broadcast.menu", language, count=count),
-        broadcast_menu_keyboard(callback.from_user.id, language),
+        broadcast_menu_keyboard(callback.from_user.id, language, interrupted_count=len(interrupted)),
+    )
+    await callback.answer()
+
+
+@router.callback_query(lambda query: (query.data or "").startswith("broadcastinterrupted:"))
+async def list_interrupted_broadcasts(callback: CallbackQuery, state: FSMContext) -> None:
+    authorized = await authorize_broadcast_callback(callback)
+    if authorized is None:
+        return
+    language, _ = authorized
+    await state.clear()
+    items = await get_interrupted_broadcasts()
+    if not items:
+        count, _ = await get_broadcast_snapshot()
+        await edit_screen(
+            callback,
+            translate("broadcast.interrupted_empty", language),
+            broadcast_menu_keyboard(callback.from_user.id, language),
+        )
+        await callback.answer()
+        return
+    await edit_screen(
+        callback,
+        translate("broadcast.interrupted_list", language),
+        broadcast_interrupted_keyboard(callback.from_user.id, language, items),
     )
     await callback.answer()
 
@@ -470,10 +498,11 @@ async def cancel_broadcast_draft(callback: CallbackQuery, state: FSMContext) -> 
         return
     await state.clear()
     count, _ = await get_broadcast_snapshot()
+    interrupted = await get_interrupted_broadcasts()
     await edit_screen(
         callback,
         translate("broadcast.menu", language, count=count),
-        broadcast_menu_keyboard(callback.from_user.id, language),
+        broadcast_menu_keyboard(callback.from_user.id, language, interrupted_count=len(interrupted)),
     )
     await callback.answer()
 
@@ -494,9 +523,24 @@ async def _run_broadcast_delivery(
     audience: str,
     explicit_ids: tuple[int, ...] | None,
     markup: InlineKeyboardMarkup | None,
+    *,
+    broadcast_id: int | None = None,
 ) -> None:
     try:
-        result = await deliver_broadcast(bot, admin_id, kind, text, through_id, count, audience, explicit_ids, markup)
+        result = await deliver_broadcast(
+            bot,
+            admin_id,
+            kind,
+            text,
+            through_id,
+            count,
+            audience,
+            explicit_ids,
+            markup,
+            broadcast_id=broadcast_id,
+        )
+        if broadcast_id is not None:
+            await set_broadcast_status(broadcast_id, "completed")
         await bot.send_message(
             admin_id,
             translate(
@@ -509,9 +553,19 @@ async def _run_broadcast_delivery(
         )
     except asyncio.CancelledError:
         logger.info("Рассылка администратора %s прервана при остановке бота", admin_id)
+        if broadcast_id is not None:
+            try:
+                await asyncio.shield(set_broadcast_status(broadcast_id, "interrupted"))
+            except Exception:
+                logger.exception("Не удалось сохранить статус прерванной рассылки %s", broadcast_id)
         raise
     except Exception:
         logger.exception("Не удалось завершить рассылку администратора %s", admin_id)
+        if broadcast_id is not None:
+            try:
+                await set_broadcast_status(broadcast_id, "failed")
+            except Exception:
+                logger.exception("Не удалось сохранить статус ошибки рассылки %s", broadcast_id)
         try:
             await bot.send_message(admin_id, translate("broadcast.failed", language))
         except Exception:
@@ -554,9 +608,28 @@ async def confirm_broadcast(callback: CallbackQuery, state: FSMContext, bot: Bot
         if count == 0:
             await callback.answer(translate("broadcast.no_users", language), show_alert=True)
             return
+        recipient_ids = await collect_recipient_ids(through_id, explicit_ids)
+        if not recipient_ids:
+            await callback.answer(translate("broadcast.no_users", language), show_alert=True)
+            return
+        button_text = draft["button_text"] if draft["kind"] == "ad" else None
+        button_url = draft["url"] if draft["kind"] == "ad" else None
+        broadcast_id = await create_broadcast(
+            callback.from_user.id,
+            draft["kind"],
+            draft["audience"],
+            draft["text"],
+            recipient_ids,
+            button_text=button_text,
+            button_url=button_url,
+        )
         await callback.answer()
-        await edit_screen(callback, translate("broadcast.sending", language, count=count), broadcast_menu_keyboard(callback.from_user.id, language))
-        markup = broadcast_ad_keyboard(draft["button_text"], draft["url"]) if draft["kind"] == "ad" else None
+        await edit_screen(
+            callback,
+            translate("broadcast.sending", language, count=len(recipient_ids)),
+            broadcast_menu_keyboard(callback.from_user.id, language),
+        )
+        markup = broadcast_ad_keyboard(button_text, button_url) if button_text and button_url else None
         task = asyncio.create_task(
             _run_broadcast_delivery(
                 bot,
@@ -565,10 +638,11 @@ async def confirm_broadcast(callback: CallbackQuery, state: FSMContext, bot: Bot
                 draft["kind"],
                 draft["text"],
                 through_id,
-                count,
+                len(recipient_ids),
                 draft["audience"],
                 explicit_ids,
                 markup,
+                broadcast_id=broadcast_id,
             )
         )
         track_broadcast_task(task)
@@ -576,6 +650,60 @@ async def confirm_broadcast(callback: CallbackQuery, state: FSMContext, bot: Bot
         task_started = True
     except Exception:
         logger.exception("Не удалось запустить рассылку администратора %s", callback.from_user.id)
+        await bot.send_message(callback.from_user.id, translate("broadcast.failed", language))
+    finally:
+        if not task_started:
+            broadcast_lock.release()
+
+
+@router.callback_query(lambda query: (query.data or "").startswith("broadcastresume:"))
+async def resume_broadcast(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
+    authorized = await authorize_broadcast_callback(callback)
+    if authorized is None:
+        return
+    language, data = authorized
+    if not data.value or not data.value.isdigit():
+        await callback.answer(translate("broadcast.not_resumable", language), show_alert=True)
+        return
+    if broadcast_lock.locked():
+        await callback.answer(translate("broadcast.busy", language), show_alert=True)
+        return
+    await broadcast_lock.acquire()
+    task_started = False
+    try:
+        record = await get_broadcast(int(data.value))
+        if record is None or record.status not in {"interrupted", "failed"} or record.remaining_count <= 0:
+            await callback.answer(translate("broadcast.not_resumable", language), show_alert=True)
+            return
+        await state.clear()
+        await set_broadcast_status(record.id, "running")
+        await callback.answer()
+        await edit_screen(
+            callback,
+            translate("broadcast.resuming", language, id=record.id, remaining=record.remaining_count),
+            broadcast_menu_keyboard(callback.from_user.id, language),
+        )
+        markup = broadcast_ad_keyboard(record.button_text, record.button_url) if record.button_text and record.button_url else None
+        task = asyncio.create_task(
+            _run_broadcast_delivery(
+                bot,
+                callback.from_user.id,
+                language,
+                record.kind,
+                record.text,
+                0,
+                record.remaining_count,
+                record.audience,
+                None,
+                markup,
+                broadcast_id=record.id,
+            )
+        )
+        track_broadcast_task(task)
+        task.add_done_callback(_release_broadcast_lock)
+        task_started = True
+    except Exception:
+        logger.exception("Не удалось возобновить рассылку администратора %s", callback.from_user.id)
         await bot.send_message(callback.from_user.id, translate("broadcast.failed", language))
     finally:
         if not task_started:

@@ -9,6 +9,7 @@ from nihao_tyan.config import settings
 from nihao_tyan.i18n import translate
 from nihao_tyan.services.activity_log import MESSAGE_UPDATE_TYPES, AdminErrorHandler, IncomingUpdateMiddleware, JournalErrorHandler, configure_journal
 from nihao_tyan.services.broadcast import cancel_active_broadcasts
+from nihao_tyan.storage.broadcasts import mark_running_broadcasts_interrupted
 from nihao_tyan.storage.database import create_database_engine, set_database_engine
 from nihao_tyan.storage.fsm import PostgreSQLStorage
 from nihao_tyan.telegram.commands import router as commands_router
@@ -32,6 +33,9 @@ async def run_bot() -> None:
         set_database_engine(engine)
         async with engine.connect() as connection:
             await connection.execute(text("SELECT 1"))
+        interrupted = await mark_running_broadcasts_interrupted()
+        if interrupted:
+            logger.warning("Marked %s unfinished broadcast(s) as interrupted after restart", interrupted)
         dispatcher = Dispatcher(storage=PostgreSQLStorage(engine), events_isolation=SimpleEventIsolation())
         dispatcher.update.outer_middleware(IncomingUpdateMiddleware())
         dispatcher.include_routers(commands_router, handlers_router)

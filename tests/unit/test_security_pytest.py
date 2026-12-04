@@ -84,20 +84,36 @@ def test_ad_prompts_track_their_cancel_button(monkeypatch):
     assert broadcast.is_current_broadcast_screen(make_callback("broadcastcancel", message_id=12), {"screen_message_id": 12})
 
 def test_attachment_batch_continues_after_telegram_rejects_a_file(monkeypatch):
+    events: list[str] = []
     callback = make_callback("files", chat_type="private", value="5")
+
+    async def record_answer(*args, **kwargs):
+        events.append("answer")
+
+    callback.answer = AsyncMock(side_effect=record_answer)
     bot = AsyncMock()
     method = SendDocument(chat_id=101, document="old")
-    bot.send_document.side_effect = [TelegramBadRequest(method, "Invalid file"), None]
+    send_results = [TelegramBadRequest(method, "Invalid file"), None]
+
+    async def record_send_document(*args, **kwargs):
+        events.append("send_document")
+        outcome = send_results.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+
+    bot.send_document = AsyncMock(side_effect=record_send_document)
     monkeypatch.setattr(support, "get_appeal", AsyncMock(return_value=SimpleNamespace(id=5)))
     monkeypatch.setattr(support, "get_appeal_messages", AsyncMock(return_value=[
-        SimpleNamespace(content_type="document", file_id="old", text="Old"),
-        SimpleNamespace(content_type="document", file_id="new", text="New"),
+        SimpleNamespace(id=1, content_type="document", file_id="old", text="Old"),
+        SimpleNamespace(id=2, content_type="document", file_id="new", text="New"),
     ]))
 
     run(support.send_user_attachments(callback, bot))
 
+    assert events[0] == "answer"
     assert bot.send_document.await_count == 2
-    callback.answer.assert_awaited_once_with("Отправлено вложений: 1. Не удалось отправить: 1.")
+    callback.answer.assert_awaited_once_with("Отправляю вложения…")
+    bot.send_message.assert_awaited_once_with(101, "Отправлено вложений: 1. Не удалось отправить: 1.")
 
 
 def test_group_start_shows_owner_buttons_without_admin_panel(monkeypatch):
@@ -342,6 +358,8 @@ def test_confirm_broadcast_runs_in_background_and_releases_lock(monkeypatch):
         bot = AsyncMock()
         monkeypatch.setattr(broadcast, "settings", SimpleNamespace(admin_ids={101}))
         monkeypatch.setattr(broadcast, "edit_screen", AsyncMock())
+        monkeypatch.setattr(broadcast, "create_broadcast", AsyncMock(return_value=77))
+        monkeypatch.setattr(broadcast, "set_broadcast_status", AsyncMock())
         monkeypatch.setattr(broadcast, "deliver_broadcast", fake_deliver)
 
         await broadcast.confirm_broadcast(callback, state, bot)
@@ -377,6 +395,8 @@ def test_broadcast_cancelled_before_first_step_still_releases_lock(monkeypatch):
         bot = AsyncMock()
         monkeypatch.setattr(broadcast, "settings", SimpleNamespace(admin_ids={101}))
         monkeypatch.setattr(broadcast, "edit_screen", AsyncMock())
+        monkeypatch.setattr(broadcast, "create_broadcast", AsyncMock(return_value=78))
+        monkeypatch.setattr(broadcast, "set_broadcast_status", AsyncMock())
         monkeypatch.setattr(broadcast, "deliver_broadcast", deliver)
 
         await broadcast.confirm_broadcast(callback, state, bot)
@@ -527,3 +547,71 @@ def test_admin_journal_reads_run_in_thread(monkeypatch):
     run(admin.show_journal_entry(make_callback("adminlogentry", chat_type="private", value="2026-09-22.0")))
 
     assert len(calls) == 3
+
+
+def test_returning_to_main_menu_clears_pending_appeal_input(monkeypatch):
+    from aiogram.fsm.context import FSMContext
+    from aiogram.fsm.storage.base import StorageKey
+    from aiogram.fsm.storage.memory import MemoryStorage
+
+    async def scenario():
+        storage = MemoryStorage()
+        state = FSMContext(storage=storage, key=StorageKey(bot_id=1, chat_id=101, user_id=101))
+        monkeypatch.setattr(support, "edit_screen", AsyncMock(return_value=15))
+        monkeypatch.setattr(main_menu, "edit_screen", AsyncMock(return_value=10))
+        monkeypatch.setattr("nihao_tyan.telegram.keyboards.main_menu.settings", SimpleNamespace(admin_ids=frozenset()))
+        create = AsyncMock()
+        monkeypatch.setattr(support, "create_appeal", create)
+
+        await support.request_appeal_text(make_callback("report", chat_type="private", message_id=15), state)
+        await support.choose_appeal_category(
+            make_callback("category", chat_type="private", message_id=15, value="technical"),
+            state,
+        )
+        assert await state.get_state() == SupportState.waiting_for_text.state
+
+        # User clicks an old main menu button from an earlier message.
+        await main_menu.open_main_menu(make_callback("main", chat_type="private", message_id=10), state)
+        assert await state.get_state() is None
+        assert await state.get_data() == {}
+        create.assert_not_awaited()
+
+    run(scenario())
+
+
+def test_appeal_view_paginates_earlier_dialog_history(monkeypatch):
+    from nihao_tyan.storage.models import AppealMessage
+
+    messages = [
+        AppealMessage(i, 5, 101, "user", f"Message {i}", "2026-10-01T10:00:00+00:00", "text", None, None)
+        for i in range(1, 11)
+    ]
+
+    async def fake_get_messages(appeal_id, limit=8, *, attachments_only=False, before_id=None):
+        if attachments_only:
+            return []
+        filtered = [item for item in messages if before_id is None or item.id < before_id]
+        return filtered[-limit:]
+
+    appeal = Appeal(5, 101, "Message 1", 0, None, "2026-10-01T10:00:00+00:00", None, "in_progress", None, None, "technical")
+    edit = AsyncMock()
+    monkeypatch.setattr(support, "get_appeal", AsyncMock(return_value=appeal))
+    monkeypatch.setattr(support, "get_appeal_offset", AsyncMock(return_value=0))
+    monkeypatch.setattr(support, "get_appeal_messages", fake_get_messages)
+    monkeypatch.setattr(support, "edit_screen", edit)
+
+    run(support.view_appeal(make_callback("appeal", chat_type="private", value="5")))
+    first_screen = edit.await_args.args[1]
+    first_markup = edit.await_args.args[2]
+    assert "Message 10" in first_screen
+    assert "Message 1\n" not in first_screen
+    earlier_button = first_markup.inline_keyboard[0][0]
+    assert earlier_button.callback_data == "appeal:101:5.3"
+
+    run(support.view_appeal(make_callback("appeal", chat_type="private", value="5.3")))
+    older_screen = edit.await_args.args[1]
+    older_markup = edit.await_args.args[2]
+    assert "Message 1" in older_screen
+    assert "Message 2" in older_screen
+    latest_button = older_markup.inline_keyboard[0][0]
+    assert latest_button.callback_data == "appeal:101:5"

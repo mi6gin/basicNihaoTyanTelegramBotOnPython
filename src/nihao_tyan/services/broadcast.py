@@ -9,6 +9,7 @@ from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramFor
 from aiogram.types import InlineKeyboardMarkup
 
 from nihao_tyan.services.activity_log import record_event
+from nihao_tyan.storage.broadcasts import get_pending_broadcast_recipients, record_broadcast_delivery
 from nihao_tyan.storage.users import get_broadcast_recipients
 
 logger = logging.getLogger(__name__)
@@ -49,6 +50,22 @@ async def recipient_batches(through_id: int, explicit_ids: tuple[int, ...] | Non
         last_id = recipients[-1]
 
 
+async def pending_recipient_batches(broadcast_id: int):
+    last_id = 0
+    while recipients := await get_pending_broadcast_recipients(broadcast_id, last_id):
+        yield recipients
+        last_id = recipients[-1]
+
+
+async def collect_recipient_ids(through_id: int, explicit_ids: tuple[int, ...] | None) -> list[int]:
+    if explicit_ids is not None:
+        return list(explicit_ids)
+    collected: list[int] = []
+    async for batch in recipient_batches(through_id, None):
+        collected.extend(batch)
+    return collected
+
+
 async def deliver_broadcast(
     bot: Bot,
     admin_id: int,
@@ -59,36 +76,55 @@ async def deliver_broadcast(
     audience: str,
     explicit_ids: tuple[int, ...] | None = None,
     reply_markup: InlineKeyboardMarkup | None = None,
+    *,
+    broadcast_id: int | None = None,
 ) -> BroadcastResult:
     sent = unavailable = failed = 0
-    record_event("broadcast_started", admin_id=admin_id, kind=kind, audience=audience, recipients=target_count)
-    async for recipients in recipient_batches(through_id, explicit_ids):
+    record_event(
+        "broadcast_started",
+        admin_id=admin_id,
+        kind=kind,
+        audience=audience,
+        recipients=target_count,
+        broadcast_id=broadcast_id,
+    )
+    batches = pending_recipient_batches(broadcast_id) if broadcast_id is not None else recipient_batches(through_id, explicit_ids)
+    async for recipients in batches:
         for user_id in recipients:
+            outcome = "failed"
             for attempt in range(3):
                 try:
                     await bot.send_message(user_id, text, reply_markup=reply_markup)
                     sent += 1
+                    outcome = "sent"
                     break
                 except TelegramRetryAfter as error:
                     if attempt == 2:
                         failed += 1
+                        outcome = "failed"
                         logger.warning("Рассылка: превышен лимит при отправке пользователю %s", user_id)
                         break
                     await asyncio.sleep(error.retry_after + 1)
                 except TelegramForbiddenError:
                     unavailable += 1
+                    outcome = "unavailable"
                     break
                 except TelegramBadRequest as error:
                     if error.message.lower().removeprefix("bad request: ") == "chat not found":
                         unavailable += 1
+                        outcome = "unavailable"
                     else:
                         failed += 1
+                        outcome = "failed"
                         logger.warning("Broadcast rejected for user %s: %s", user_id, error)
                     break
                 except TelegramAPIError as error:
                     failed += 1
+                    outcome = "failed"
                     logger.warning("Рассылка: не удалось отправить пользователю %s: %s", user_id, error)
                     break
+            if broadcast_id is not None:
+                await record_broadcast_delivery(broadcast_id, user_id, outcome)
             await asyncio.sleep(SEND_INTERVAL_SECONDS)
     result = BroadcastResult(sent=sent, unavailable=unavailable, failed=failed)
     record_event(
@@ -99,5 +135,6 @@ async def deliver_broadcast(
         sent=result.sent,
         unavailable=result.unavailable,
         failed=result.failed,
+        broadcast_id=broadcast_id,
     )
     return result

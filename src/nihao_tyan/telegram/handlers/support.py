@@ -33,7 +33,7 @@ from nihao_tyan.telegram.keyboards.support import (
     rating_keyboard,
     support_keyboard,
 )
-from nihao_tyan.telegram.presentation import appeal_category, appeal_status, format_dialog
+from nihao_tyan.telegram.presentation import appeal_category, appeal_status, format_dialog, format_dialog_page
 from nihao_tyan.telegram.states import SupportState
 
 logger = logging.getLogger(__name__)
@@ -95,17 +95,19 @@ async def view_appeal(callback: CallbackQuery) -> None:
     if authorized is None:
         return
     language, data = authorized
-    if not data.value or not data.value.isdigit():
+    request = parse_attachments_request(data.value)
+    if request is None:
         await callback.answer(translate("error.not_found", language), show_alert=True)
         return
-    appeal = await get_appeal(callback.from_user.id, int(data.value))
-    offset = await get_appeal_offset(callback.from_user.id, int(data.value))
+    appeal_id, before_id = request
+    appeal = await get_appeal(callback.from_user.id, appeal_id)
+    offset = await get_appeal_offset(callback.from_user.id, appeal_id)
     if appeal is None or offset is None:
         await callback.answer(translate("error.not_found", language), show_alert=True)
         return
     status = appeal_status(appeal, language)
-    messages = await get_appeal_messages(appeal.id, limit=9)
-    dialog = format_dialog(messages, language)
+    messages = await get_appeal_messages(appeal.id, limit=9, before_id=before_id)
+    dialog, oldest_shown_id, has_older = format_dialog_page(messages, language)
     await edit_screen(
         callback,
         translate(
@@ -123,6 +125,8 @@ async def view_appeal(callback: CallbackQuery) -> None:
             appeal.id,
             appeal.workflow_status == "closed",
             bool(await get_appeal_messages(appeal.id, limit=1, attachments_only=True)),
+            older_before_id=oldest_shown_id if has_older else None,
+            viewing_history=before_id is not None,
         ),
     )
     await callback.answer()
@@ -414,12 +418,16 @@ async def send_user_attachments(callback: CallbackQuery, bot: Bot) -> None:
         return
     has_more = len(fetched) > ATTACHMENTS_PAGE_SIZE
     batch = fetched[1:] if has_more else fetched
+    await callback.answer(translate("support.attachments_sending", language))
     sent, failed = await send_attachments(bot, callback.from_user.id, batch)
+    if failed:
+        await bot.send_message(
+            callback.from_user.id,
+            translate("support.attachments_partial", language, count=sent, failed=failed),
+        )
     if has_more:
         await bot.send_message(
             callback.from_user.id,
             translate("support.attachments_more_prompt", language, number=appeal.id),
             reply_markup=attachments_more_keyboard(callback.from_user.id, appeal.id, batch[0].id, language, action="files"),
         )
-    key = "support.attachments_partial" if failed else "support.attachments_sent"
-    await callback.answer(translate(key, language, count=sent, failed=failed))

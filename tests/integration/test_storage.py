@@ -12,6 +12,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import create_async_engine
 
 import nihao_tyan.storage.appeals as appeals
+import nihao_tyan.storage.broadcasts as broadcasts
 import nihao_tyan.storage.chats as chats
 import nihao_tyan.storage.users as users
 from nihao_tyan.storage.database import set_database_engine
@@ -396,3 +397,40 @@ class StorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(set(seen_files)), 51)
         self.assertIn("file-1", seen_files)
         self.assertIn("file-51", seen_files)
+
+    async def test_broadcast_progress_persists_and_resumes_without_duplicates(self) -> None:
+        from unittest.mock import AsyncMock, patch
+
+        import nihao_tyan.services.broadcast as broadcast_service
+
+        broadcast_id = await broadcasts.create_broadcast(42, "news", "selected", "Hello all", [7, 8, 9])
+        await broadcasts.record_broadcast_delivery(broadcast_id, 7, "sent")
+        await broadcasts.record_broadcast_delivery(broadcast_id, 8, "unavailable")
+
+        marked = await broadcasts.mark_running_broadcasts_interrupted()
+        self.assertEqual(marked, 1)
+        interrupted = await broadcasts.get_interrupted_broadcasts()
+        self.assertEqual(len(interrupted), 1)
+        self.assertEqual((interrupted[0].id, interrupted[0].remaining_count), (broadcast_id, 1))
+
+        await broadcasts.set_broadcast_status(broadcast_id, "running")
+        bot = AsyncMock()
+        with patch.object(broadcast_service, "SEND_INTERVAL_SECONDS", 0):
+            result = await broadcast_service.deliver_broadcast(
+                bot,
+                42,
+                "news",
+                "Hello all",
+                0,
+                1,
+                "selected",
+                broadcast_id=broadcast_id,
+            )
+        await broadcasts.set_broadcast_status(broadcast_id, "completed")
+
+        self.assertEqual((result.sent, result.unavailable, result.failed), (1, 0, 0))
+        bot.send_message.assert_awaited_once_with(9, "Hello all", reply_markup=None)
+        final = await broadcasts.get_broadcast(broadcast_id)
+        self.assertIsNotNone(final)
+        self.assertEqual((final.status, final.sent_count, final.unavailable_count, final.remaining_count), ("completed", 2, 1, 0))
+        self.assertEqual(await broadcasts.get_interrupted_broadcasts(), [])

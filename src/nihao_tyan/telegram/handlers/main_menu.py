@@ -1,4 +1,5 @@
 from aiogram import Router
+from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
 from nihao_tyan.i18n import translate
@@ -24,11 +25,12 @@ async def send_main_menu(message: Message, language: str) -> None:
 
 
 @router.callback_query(lambda query: (query.data or "").startswith("main:"))
-async def open_main_menu(callback: CallbackQuery) -> None:
+async def open_main_menu(callback: CallbackQuery, state: FSMContext) -> None:
     authorized = await authorize_callback(callback, allow_group=True)
     if authorized is None:
         return
     language, _ = authorized
+    await state.clear()
     private_chat = callback.message.chat.type == "private"
     await edit_screen(
         callback,

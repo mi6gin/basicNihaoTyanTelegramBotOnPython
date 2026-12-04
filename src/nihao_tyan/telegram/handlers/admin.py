@@ -40,7 +40,7 @@ from nihao_tyan.telegram.keyboards.admin import (
     admin_reply_templates_keyboard,
 )
 from nihao_tyan.telegram.keyboards.support import attachments_more_keyboard, created_keyboard, rating_keyboard
-from nihao_tyan.telegram.presentation import appeal_category, appeal_status, format_dialog, format_journal_entry
+from nihao_tyan.telegram.presentation import appeal_category, appeal_status, format_dialog, format_dialog_page, format_journal_entry
 from nihao_tyan.telegram.states import AdminState
 
 logger = logging.getLogger(__name__)
@@ -90,13 +90,18 @@ def parse_appeal_position(value: str | None) -> tuple[int, str, int] | None:
     return int(parts[0]), filter_name, offset
 
 
-def admin_appeal_view_text(appeal: Appeal, messages: list, language: str) -> str:
+def parse_appeal_before_id(value: str | None) -> int | None:
+    parts = (value or "").split(".")
+    return int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else None
+
+
+def admin_appeal_view_text(appeal: Appeal, messages: list, language: str, *, dialog: str | None = None) -> str:
     result = translate(
         "admin.view", language,
         number=appeal.id,
         user_id=appeal.user_id,
         category=appeal_category(appeal.category, language),
-        dialog=format_dialog(messages, language),
+        dialog=dialog if dialog is not None else format_dialog(messages, language),
         status=appeal_status(appeal, language, admin=True),
     )
     if appeal.workflow_status == "closed":
@@ -381,10 +386,12 @@ async def view_admin_appeal(callback: CallbackQuery) -> None:
         await callback.answer(translate("error.not_found", language), show_alert=True)
         return
     _, filter_name, offset = position
-    messages = await get_appeal_messages(appeal.id, limit=9)
+    before_id = parse_appeal_before_id(data.value)
+    messages = await get_appeal_messages(appeal.id, limit=9, before_id=before_id)
+    dialog, oldest_shown_id, has_older = format_dialog_page(messages, language)
     await edit_screen(
         callback,
-        admin_appeal_view_text(appeal, messages, language),
+        admin_appeal_view_text(appeal, messages, language, dialog=dialog),
         admin_appeal_keyboard(
             callback.from_user.id,
             language,
@@ -393,6 +400,8 @@ async def view_admin_appeal(callback: CallbackQuery) -> None:
             offset,
             appeal.workflow_status != "closed",
             bool(await get_appeal_messages(appeal.id, limit=1, attachments_only=True)),
+            older_before_id=oldest_shown_id if has_older else None,
+            viewing_history=before_id is not None,
         ),
     )
     await callback.answer()
@@ -655,12 +664,16 @@ async def send_admin_attachments(callback: CallbackQuery, bot: Bot) -> None:
         return
     has_more = len(fetched) > ATTACHMENTS_PAGE_SIZE
     batch = fetched[1:] if has_more else fetched
+    await callback.answer(translate("support.attachments_sending", language))
     sent, failed = await send_attachments(bot, callback.from_user.id, batch)
+    if failed:
+        await bot.send_message(
+            callback.from_user.id,
+            translate("support.attachments_partial", language, count=sent, failed=failed),
+        )
     if has_more:
         await bot.send_message(
             callback.from_user.id,
             translate("support.attachments_more_prompt", language, number=appeal.id),
             reply_markup=attachments_more_keyboard(callback.from_user.id, appeal.id, batch[0].id, language, action="adminfiles"),
         )
-    key = "support.attachments_partial" if failed else "support.attachments_sent"
-    await callback.answer(translate(key, language, count=sent, failed=failed))

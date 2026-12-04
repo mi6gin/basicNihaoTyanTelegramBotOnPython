@@ -20,14 +20,36 @@ def admin_menu_keyboard(user_id: int, language: str) -> InlineKeyboardMarkup:
     )
 
 
-def broadcast_menu_keyboard(user_id: int, language: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text=translate("broadcast.news", language), callback_data=Callback("broadcastnews", user_id).pack())],
-            [InlineKeyboardButton(text=translate("broadcast.ad", language), callback_data=Callback("broadcastad", user_id).pack())],
-            [InlineKeyboardButton(text=translate("button.back", language), callback_data=Callback("admin", user_id).pack())],
+def broadcast_menu_keyboard(user_id: int, language: str, *, interrupted_count: int = 0) -> InlineKeyboardMarkup:
+    buttons = [
+        [InlineKeyboardButton(text=translate("broadcast.news", language), callback_data=Callback("broadcastnews", user_id).pack())],
+        [InlineKeyboardButton(text=translate("broadcast.ad", language), callback_data=Callback("broadcastad", user_id).pack())],
+    ]
+    if interrupted_count > 0:
+        buttons.append(
+            [
+                InlineKeyboardButton(
+                    text=translate("broadcast.interrupted_button", language, count=interrupted_count),
+                    callback_data=Callback("broadcastinterrupted", user_id).pack(),
+                )
+            ]
+        )
+    buttons.append([InlineKeyboardButton(text=translate("button.back", language), callback_data=Callback("admin", user_id).pack())])
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def broadcast_interrupted_keyboard(user_id: int, language: str, items: list) -> InlineKeyboardMarkup:
+    buttons = [
+        [
+            InlineKeyboardButton(
+                text=translate("broadcast.interrupted_item", language, id=item.id, remaining=item.remaining_count, total=item.total_recipients),
+                callback_data=Callback("broadcastresume", user_id, str(item.id)).pack(),
+            )
         ]
-    )
+        for item in items
+    ]
+    buttons.append([InlineKeyboardButton(text=translate("button.back", language), callback_data=Callback("broadcast", user_id).pack())])
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
 def broadcast_audience_keyboard(user_id: int, language: str) -> InlineKeyboardMarkup:
@@ -246,8 +268,28 @@ def admin_appeal_keyboard(
     offset: int,
     can_answer: bool,
     has_attachments: bool = False,
+    *,
+    older_before_id: int | None = None,
+    viewing_history: bool = False,
 ) -> InlineKeyboardMarkup:
     buttons = []
+    history_row = []
+    if older_before_id is not None:
+        history_row.append(
+            InlineKeyboardButton(
+                text=translate("support.earlier_messages", language),
+                callback_data=Callback("adminappeal", user_id, f"{appeal_id}.{filter_name}.{offset}.{older_before_id}").pack(),
+            )
+        )
+    if viewing_history:
+        history_row.append(
+            InlineKeyboardButton(
+                text=translate("support.latest_messages", language),
+                callback_data=Callback("adminappeal", user_id, f"{appeal_id}.{filter_name}.{offset}").pack(),
+            )
+        )
+    if history_row:
+        buttons.append(history_row)
     if has_attachments:
         buttons.append(
             [InlineKeyboardButton(text=translate("support.attachments", language), callback_data=Callback("adminfiles", user_id, str(appeal_id)).pack())]

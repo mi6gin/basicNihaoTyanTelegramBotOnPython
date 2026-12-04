@@ -91,3 +91,38 @@ data_imports = Table(
     Column("name", Text, primary_key=True),
     Column("imported_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
 )
+
+broadcasts = Table(
+    "broadcasts",
+    metadata,
+    Column("id", BigInteger, Identity(), primary_key=True),
+    Column("admin_id", BigInteger, nullable=False),
+    Column("kind", String(10), nullable=False),
+    Column("audience", String(20), nullable=False),
+    Column("text", Text, nullable=False),
+    Column("button_text", Text),
+    Column("button_url", Text),
+    Column("status", String(20), nullable=False, server_default="running"),
+    Column("total_recipients", BigInteger, nullable=False, server_default="0"),
+    Column("sent_count", BigInteger, nullable=False, server_default="0"),
+    Column("unavailable_count", BigInteger, nullable=False, server_default="0"),
+    Column("failed_count", BigInteger, nullable=False, server_default="0"),
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    Column("updated_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    Column("finished_at", DateTime(timezone=True)),
+    CheckConstraint("kind IN ('news', 'ad')", name="broadcasts_kind_check"),
+    CheckConstraint("audience IN ('all', 'admins', 'selected')", name="broadcasts_audience_check"),
+    CheckConstraint("status IN ('running', 'completed', 'interrupted', 'failed')", name="broadcasts_status_check"),
+)
+Index("broadcasts_status_updated", broadcasts.c.status, broadcasts.c.updated_at.desc())
+
+broadcast_deliveries = Table(
+    "broadcast_deliveries",
+    metadata,
+    Column("broadcast_id", BigInteger, ForeignKey("broadcasts.id", ondelete="CASCADE"), primary_key=True),
+    Column("user_id", BigInteger, primary_key=True),
+    Column("status", String(20), nullable=False, server_default="pending"),
+    Column("updated_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    CheckConstraint("status IN ('pending', 'sent', 'unavailable', 'failed')", name="broadcast_deliveries_status_check"),
+)
+Index("broadcast_deliveries_pending", broadcast_deliveries.c.broadcast_id, broadcast_deliveries.c.status, broadcast_deliveries.c.user_id)
